@@ -13,7 +13,7 @@ set ConfigFileName "BuildCfg"
 # ######### SECONDARY PARAMS #############
 set resource_folder_rel_path "../src"
 set install_loc [defvar_get -name ACTEL_SW_DIR]
-set mss_config_loc [file normalize [file join $install_loc bin64 pfasc_mss]]
+set mss_config_loc [file normalize [file join $install_loc bin64 pfsoc_mss]]
 if {[info script] ne ""} {
     set local_dir [file dirname [file normalize [info script]]]
 } else {
