@@ -833,74 +833,79 @@ proc CollectSDCConstraints { iCfgDataArray SYNList PARList TIMList} {
 global DebugThisScript
 ::LiberoUtils::DEBUG_MSG $DebugThisScript "Entering [dict get [info frame [info frame]] proc]"
 
-
 upvar 1 $iCfgDataArray CfgDataArrayInt
 upvar 1 $SYNList SYNListInt
 upvar 1 $PARList PARListInt
 upvar 1 $TIMList TIMListInt
 
 set Keyword TMCON
-set FNAME [join "$Keyword _FNAME" ""]
-set FNAMELEN [join "$FNAME _length" ""]
-set FNAME0 [join "$Keyword _FNAME0" ""]
-set FTOOL [join "$Keyword _TOOL" ""]
+set FNAME "${Keyword}_FNAME"
+set FNAMELEN "${FNAME}_length"
+set FNAME0 "${Keyword}_FNAME0"
+set FTOOL "${Keyword}_TOOL"
 
-set checkelement1 [array names CfgDataArrayInt $FNAME ]
-set checkelement2 [array names CfgDataArrayInt $FNAME0 ]
-
-if {${checkelement1} != "" || ${checkelement2} != ""} {
-    #if we have one only constraint
-    if {[ llength [array names CfgDataArrayInt $FNAME] ] == 1 && ${CfgDataArrayInt($FNAME)} != ""} {
-        puts "Info: Loading single SDC Constraints"
-
-        set ParIdx [string first P $CfgDataArrayInt($FTOOL) ]
-        set SynIdx [string first S $CfgDataArrayInt($FTOOL) ]
-        set TimIdx [string first V $CfgDataArrayInt($FTOOL) ]
-
-        if {${ParIdx}!=-1} {
-            lappend PARListInt $CfgDataArrayInt($FNAME)
-        }
-        if {${SynIdx}!=-1} {
-            lappend SYNListInt $CfgDataArrayInt($FNAME)
-        }
-        if {${TimIdx}!=-1} {
-            lappend TIMListInt $CfgDataArrayInt($FNAME)
-        }
-
-    #if we have more constraints (when suffixed with 0,1,... means that we have more than 1 constraints...we check first one
-    } elseif {[ llength [array names CfgDataArrayInt $FNAME0] ] == 1 && ${CfgDataArrayInt($FNAMELEN)}>1} {
-
-        puts "Info: Loading Multiple  SDC Constraints"
-
-        set looplen $CfgDataArrayInt($FNAMELEN)
-
-        for {set i 0} {$i < $looplen} {incr i} {
-
-            set FTOOLi $FTOOL$i
-            set FNAMEi $FNAME$i
-
-            set ParIdx [string first P $CfgDataArrayInt($FTOOLi)]
-            set SynIdx [string first S $CfgDataArrayInt($FTOOLi)]
-            set TimIdx [string first V $CfgDataArrayInt($FTOOLi)]
-
-            if {${ParIdx}!=-1} {
-                lappend PARListInt $CfgDataArrayInt($FNAMEi)
-            }
-            if {${SynIdx}!=-1} {
-                lappend SYNListInt $CfgDataArrayInt($FNAMEi)
-            }
-            if {${TimIdx}!=-1} {
-                lappend TIMListInt $CfgDataArrayInt($FNAMEi)
-            }
-
-        }
-
-    } else {
-        puts "Info: No TIMING CONSTRAINTS specified........you can add it in the constraints folder and specify it in the BuildCFG file"
-    }
-
+set singleVal ""
+if {[info exists CfgDataArrayInt($FNAME)]} {
+    set singleVal [string trim $CfgDataArrayInt($FNAME)]
 }
 
+if {$singleVal ne ""} {
+    puts "Info: Loading single SDC Constraints"
+
+    set toolVal ""
+    if {[info exists CfgDataArrayInt($FTOOL)]} {
+        set toolVal $CfgDataArrayInt($FTOOL)
+    }
+
+    set ParIdx [string first P $toolVal]
+    set SynIdx [string first S $toolVal]
+    set TimIdx [string first V $toolVal]
+
+    if {${ParIdx}!=-1} {
+        lappend PARListInt $singleVal
+    }
+    if {${SynIdx}!=-1} {
+        lappend SYNListInt $singleVal
+    }
+    if {${TimIdx}!=-1} {
+        lappend TIMListInt $singleVal
+    }
+} elseif {[info exists CfgDataArrayInt($FNAME0)] && [info exists CfgDataArrayInt($FNAMELEN)] && ${CfgDataArrayInt($FNAMELEN)} > 1} {
+    puts "Info: Loading Multiple  SDC Constraints"
+
+    set looplen $CfgDataArrayInt($FNAMELEN)
+
+    for {set i 0} {$i < $looplen} {incr i} {
+        set FTOOLi "$FTOOL$i"
+        set FNAMEi "$FNAME$i"
+
+        if {[info exists CfgDataArrayInt($FNAMEi)]} {
+            set itemVal [string trim $CfgDataArrayInt($FNAMEi)]
+            if {$itemVal ne ""} {
+                set toolVal ""
+                if {[info exists CfgDataArrayInt($FTOOLi)]} {
+                    set toolVal $CfgDataArrayInt($FTOOLi)
+                }
+
+                set ParIdx [string first P $toolVal]
+                set SynIdx [string first S $toolVal]
+                set TimIdx [string first V $toolVal]
+
+                if {${ParIdx}!=-1} {
+                    lappend PARListInt $itemVal
+                }
+                if {${SynIdx}!=-1} {
+                    lappend SYNListInt $itemVal
+                }
+                if {${TimIdx}!=-1} {
+                    lappend TIMListInt $itemVal
+                }
+            }
+        }
+    }
+} else {
+    puts "Info: No TIMING CONSTRAINTS specified........you can add it in the constraints folder and specify it in the BuildCFG file"
+}
 }
 
 proc CollectConstraints { iCfgDataArray ConstrList iKeyword} {
@@ -910,48 +915,37 @@ global DebugThisScript
 upvar 1 $iCfgDataArray CfgDataArrayInt
 upvar 1 $ConstrList ConstrListInt
 
-#error checking
 if {${iKeyword} != "IOCON" && ${iKeyword} != "FPCON" } {
-
     error " private procedure invalid contraint keyword"
-
 }
 
-set FNAME [join "$iKeyword _FNAME" ""]
-set FNAMELEN [join "$FNAME _length" ""]
-set FNAME0 [join "$iKeyword _FNAME0" ""]
-set FTOOL [join "$iKeyword _TOOL" ""]
+set FNAME "${iKeyword}_FNAME"
+set FNAMELEN "${FNAME}_length"
+set FNAME0 "${iKeyword}_FNAME0"
 
-set checkelement1 [array names CfgDataArrayInt $FNAME ]
-set checkelement2 [array names CfgDataArrayInt $FNAME0 ]
+set singleVal ""
+if {[info exists CfgDataArrayInt($FNAME)]} {
+    set singleVal [string trim $CfgDataArrayInt($FNAME)]
+}
 
-if {${checkelement1} != "" || ${checkelement2} != ""} {
-    #if we have one only constraint
-    if {[ llength [array names CfgDataArrayInt $FNAME] ] == 1 && ${CfgDataArrayInt($FNAME)} != ""} {
-        puts "Info: Loading single $iKeyword Constraints"
-
-        lappend ConstrListInt $CfgDataArrayInt($FNAME)
-
-    #if we have more constraints (when suffixed with 0,1,... means that we have more than 1 constraints...we check first one
-    } elseif {[ llength [array names CfgDataArrayInt $FNAME0] ] == 1 && ${CfgDataArrayInt($FNAMELEN)}>1} {
-
-        puts "Info: Loading Multiple $iKeyword Constraints"
-
-        set looplen $CfgDataArrayInt($FNAMELEN)
-
-        for {set i 0} {$i < $looplen} {incr i} {
-
-            set FNAMEi $FNAME$i
-            lappend ConstrListInt $CfgDataArrayInt($FNAMEi)
-
+if {$singleVal ne ""} {
+    ::LiberoUtils::DEBUG_MSG $DebugThisScript "Info: Loading single $iKeyword Constraints ($singleVal)"
+    lappend ConstrListInt $singleVal
+} elseif {[info exists CfgDataArrayInt($FNAME0)] && [info exists CfgDataArrayInt($FNAMELEN)] && ${CfgDataArrayInt($FNAMELEN)} > 1} {
+    ::LiberoUtils::DEBUG_MSG $DebugThisScript "Info: Loading Multiple $iKeyword Constraints"
+    set looplen $CfgDataArrayInt($FNAMELEN)
+    for {set i 0} {$i < $looplen} {incr i} {
+        set FNAMEi "$FNAME$i"
+        if {[info exists CfgDataArrayInt($FNAMEi)]} {
+            set itemVal [string trim $CfgDataArrayInt($FNAMEi)]
+            if {$itemVal ne ""} {
+                lappend ConstrListInt $itemVal
+            }
         }
-
-    } else {
-        puts "Info: No $iKeyword CONSTRAINTS specified........you can add it in the constraints folder and specify it in the BuildCFG file"
     }
-
+} else {
+    ::LiberoUtils::DEBUG_MSG $DebugThisScript "Info: No $iKeyword CONSTRAINTS specified"
 }
-
 }
 
 proc ::LiberoUtils::LoadConstraints { iParamsArray iCfgDataArray iConstraintPath iBuildDir iTopLib } {
@@ -977,16 +971,22 @@ set par_filelist {}
 set syn_filelist {}
 set ver_filelist {}
 
+puts "ADAD"
 
 ####COLLECT IO_PDCs
 CollectConstraints CfgDataArrayInt pdc_par_filelist IOCON
 DEBUG_MSG $DebugThisScript "pdc_par_filelist $pdc_par_filelist"
 # ####COLLECT SDCs
+
+
+puts "BDAD"
 CollectSDCConstraints CfgDataArrayInt sdc_syn_filelist sdc_par_filelist sdc_tim_filelist
 DEBUG_MSG $DebugThisScript "sdc_syn_filelist $sdc_syn_filelist"
 DEBUG_MSG $DebugThisScript "sdc_par_filelist $sdc_par_filelist"
 DEBUG_MSG $DebugThisScript "sdc_tim_filelist $sdc_tim_filelist"
 
+
+puts "CDAD"
 # ####COLLECT FPs
 CollectConstraints CfgDataArrayInt fpc_par_filelist FPCON
 DEBUG_MSG $DebugThisScript "fpc_par_filelist $fpc_par_filelist"
@@ -1108,18 +1108,19 @@ proc ::LiberoUtils::SourceScript { iCfgDataArray iScriptType iResourceFolder} {
 global DebugThisScript
 DEBUG_MSG $DebugThisScript "Entering [dict get [info frame [info frame]] proc]"
 
-
 upvar 1 $iCfgDataArray CfgDataArrayInt
 
-set checkelement1 [array names CfgDataArrayInt $iScriptType ]
-
-if {${checkelement1} != "" } {
-
-    if {${CfgDataArrayInt($iScriptType)} != ""} {
-        puts "Info: Sourcing $CfgDataArrayInt($iScriptType) script"
-        source $iResourceFolder/userscripts/$CfgDataArrayInt($iScriptType)
+if {[info exists CfgDataArrayInt($iScriptType)]} {
+    set scriptName [string trim $CfgDataArrayInt($iScriptType)]
+    if {$scriptName ne ""} {
+        set scriptFile [file join $iResourceFolder userscripts $scriptName]
+        if {[file exists $scriptFile]} {
+            puts "Info: Sourcing $scriptName script"
+            source $scriptFile
+        } else {
+            puts "Warning: User script '$scriptFile' specified for $iScriptType does not exist"
+        }
     }
-
 }
 
 }
