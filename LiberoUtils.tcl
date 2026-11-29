@@ -1,5 +1,8 @@
 package require Tcl 8.6
 
+if {![info exists ::DebugThisScript]} { set ::DebugThisScript 0 }
+if {![info exists ::mylog]}           { set ::mylog "stdout" }
+
 namespace eval ::LiberoUtils {
 
     namespace export \
@@ -8,6 +11,16 @@ namespace eval ::LiberoUtils {
         DefaultConfig \
         CfgGet \
         LoadConfiguration \
+        InitLogging \
+        FinalizeLogging \
+        LogStage \
+        EnterProc \
+        GetCurrentStage \
+        GetLastProc \
+        LogErrorTrace \
+        INFO_MSG \
+        WARN_MSG \
+        ERR_MSG \
         DEBUG_MSG \
         DEBUG_DICT \
         DEBUG_ARRAY \
@@ -38,14 +51,26 @@ namespace eval ::LiberoUtils {
         PullHssSubtree \
         CheckVault
 
-    variable version 2.0
-    variable MyDescription "LiberoUtils (Dict Architecture)"
+    variable version 2.2
+    variable MyDescription "LiberoUtils (Dict Architecture + Procedure & Stack Tracing)"
     variable home [file dirname [file normalize [info script]]]
 
-    # Shared component tracking for *_recursive.tcl source override
+    # Shared component tracking & sourced-file stack for error tracing
     variable currentTop ""
     variable sharedOwner
     array set sharedOwner {}
+    variable sourcedFileStack {}
+    variable failedSourcedChain {}
+
+    # Logging, procedure tracking & stage timing state
+    variable currentStage "Initialization"
+    variable lastEnteredProc "MAIN"
+    variable runStartMs 0
+    variable stageStartMs 0
+    variable debugToConsole 0
+    variable traceProcs 1
+    variable earlyMessages {}
+    variable logInitialized 0
 
     # Schema paths whose values are nested sub-dicts (rather than scalar/list leaves)
     variable nestedDictPaths {
@@ -66,14 +91,375 @@ namespace eval ::LiberoUtils {
 }
 
 # ==============================================================================
+# STRUCTURED LOGGING, PROCEDURE ENTRY TRACING & CRASH-PROOF ERROR REPORTING
+# ==============================================================================
+
+proc ::LiberoUtils::SafeMillis {} {
+    if {[catch {clock milliseconds} ms]} {
+        return 0
+    }
+    return $ms
+}
+
+proc ::LiberoUtils::GetTimestamp {} {
+    if {[catch {clock seconds} nowSec]} {
+        return "0000-00-00 00:00:00"
+    }
+    if {[catch {clock format $nowSec -format "%Y-%m-%d %H:%M:%S"} ts]} {
+        return "t=${nowSec}s"
+    }
+    return $ts
+}
+
+proc ::LiberoUtils::GetCurrentStage {} {
+    variable currentStage
+    return $currentStage
+}
+
+proc ::LiberoUtils::GetLastProc {} {
+    variable lastEnteredProc
+    return $lastEnteredProc
+}
+
+proc ::LiberoUtils::GetCallerName {} {
+    set skipProcs {
+        GetCallerName   ::LiberoUtils::GetCallerName
+        WriteLogLine    ::LiberoUtils::WriteLogLine
+        EnterProc       ::LiberoUtils::EnterProc
+        DEBUG_MSG       ::LiberoUtils::DEBUG_MSG
+        INFO_MSG        ::LiberoUtils::INFO_MSG
+        WARN_MSG        ::LiberoUtils::WARN_MSG
+        ERR_MSG         ::LiberoUtils::ERR_MSG
+        LogStage        ::LiberoUtils::LogStage
+        LogErrorTrace   ::LiberoUtils::LogErrorTrace
+        FinalizeLogging ::LiberoUtils::FinalizeLogging
+    }
+    set found "MAIN"
+    catch {
+        for {set lvl [expr {[info level] - 1}]} {$lvl >= 1} {incr lvl -1} {
+            set procName [lindex [info level $lvl] 0]
+            if {$procName ni $skipProcs} {
+                set found [namespace tail $procName]
+                break
+            }
+        }
+    }
+    return $found
+}
+
+proc ::LiberoUtils::AppendToLogFile {textBlock} {
+    global mylog
+    if {![info exists mylog] || $mylog eq "" || $mylog eq "stdout"} {
+        return
+    }
+    if {[catch {
+        set logDir [file dirname $mylog]
+        if {![file isdirectory $logDir]} {
+            file mkdir $logDir
+        }
+        set fid [open $mylog a]
+        puts $fid $textBlock
+        close $fid
+    } ioErr]} {
+        puts "Warning: \[Logger\] Could not write to logfile '$mylog': $ioErr"
+    }
+}
+
+proc ::LiberoUtils::WriteLogLine {level msg} {
+    global mylog
+    variable debugToConsole
+    variable logInitialized
+    variable earlyMessages
+
+    set ts [GetTimestamp]
+    set caller [GetCallerName]
+
+    switch -exact -- $level {
+        "STAGE" { set line "Info: \[$ts\] \[STAGE\] ========== $msg ==========" }
+        "PROC"  { set line "Info: \[$ts\] \[PROC\] $msg" }
+        "DEBUG" { set line "Info: (DEBUG) \[$ts\] \[$caller\] $msg" }
+        "WARN"  { set line "Warning: \[$ts\] \[$caller\] $msg" }
+        "ERROR" { set line "Error: \[$ts\] \[$caller\] $msg" }
+        default { set line "Info: \[$ts\] \[$caller\] $msg" }
+    }
+
+    set hasLogFile [expr {[info exists mylog] && $mylog ne "" && $mylog ne "stdout"}]
+
+    # Always print INFO/WARN/ERROR/STAGE/PROC to Libero GUI console; print DEBUG if stdout-only or debug_to_console=1
+    if {$level ne "DEBUG" || !$hasLogFile || $debugToConsole == 1} {
+        puts $line
+    }
+
+    if {!$logInitialized} {
+        lappend earlyMessages $line
+    } elseif {$hasLogFile} {
+        AppendToLogFile $line
+    }
+}
+
+proc ::LiberoUtils::EnterProc {{contextInfo ""}} {
+    variable traceProcs
+    variable lastEnteredProc
+
+    set callerProc "UNKNOWN_PROC"
+    catch {
+        if {[info level] >= 2} {
+            set rawName [lindex [info level -1] 0]
+            set resolved [uplevel 1 [list namespace which -command $rawName]]
+            set callerProc [expr {$resolved ne "" ? $resolved : $rawName}]
+        }
+    }
+    set lastEnteredProc $callerProc
+
+    if {$contextInfo ne ""} {
+        set msg "--> ENTER $callerProc ($contextInfo)"
+    } else {
+        set msg "--> ENTER $callerProc"
+    }
+
+    if {$traceProcs == 1} {
+        WriteLogLine "PROC" $msg
+    } else {
+        set dbg [expr {[info exists ::DebugThisScript] ? $::DebugThisScript : 0}]
+        DEBUG_MSG $dbg $msg
+    }
+}
+
+proc ::LiberoUtils::INFO_MSG {iMsg} {
+    WriteLogLine "INFO" $iMsg
+}
+
+proc ::LiberoUtils::WARN_MSG {iMsg} {
+    WriteLogLine "WARN" $iMsg
+}
+
+proc ::LiberoUtils::ERR_MSG {iMsg} {
+    WriteLogLine "ERROR" $iMsg
+}
+
+proc ::LiberoUtils::DEBUG_MSG {iDebug iMsg} {
+    if {$iDebug == 1} {
+        WriteLogLine "DEBUG" $iMsg
+    }
+}
+
+proc ::LiberoUtils::InitLogging {iCfgDict} {
+    global DebugThisScript
+    global mylog
+    variable debugToConsole
+    variable traceProcs
+    variable runStartMs
+    variable stageStartMs
+    variable earlyMessages
+    variable logInitialized
+
+    EnterProc
+
+    set nowMs [SafeMillis]
+    if {$runStartMs == 0} {
+        set runStartMs $nowMs
+    }
+    set stageStartMs $nowMs
+
+    set dbgConsoleVal [string trim [CfgGet $iCfgDict {logging debug_to_console} 0]]
+    set debugToConsole [expr {$dbgConsoleVal eq "1" ? 1 : 0}]
+
+    set traceVal [string trim [CfgGet $iCfgDict {logging trace_procs} 1]]
+    set traceProcs [expr {$traceVal eq "0" ? 0 : 1}]
+
+    if {[info exists mylog] && $mylog ne "" && $mylog ne "stdout"} {
+        if {[file exists $mylog]} {
+            file delete -force $mylog
+        }
+        set ts [GetTimestamp]
+        set prjName [CfgGet $iCfgDict {project name} "Unknown"]
+        set headerLines [list \
+            "# ==============================================================================" \
+            "# Libero SoC Automation Build Log" \
+            "# Project   : $prjName" \
+            "# Started   : $ts" \
+            "# WorkDir   : [pwd]" \
+            "# LogFile   : $mylog" \
+            "# ==============================================================================" \
+        ]
+        if {[llength $earlyMessages] > 0} {
+            lappend headerLines {*}$earlyMessages
+        }
+        AppendToLogFile [join $headerLines "\n"]
+    }
+
+    set earlyMessages {}
+    set logInitialized 1
+    INFO_MSG "Logging initialized (debug=$DebugThisScript, trace_procs=$traceProcs, target=$mylog)"
+}
+
+proc ::LiberoUtils::LogStage {stageName} {
+    variable currentStage
+    variable stageStartMs
+    variable runStartMs
+
+    set nowMs [SafeMillis]
+    if {$runStartMs == 0} {
+        set runStartMs $nowMs
+    }
+    if {$currentStage ne "" && $currentStage ne "Initialization" && $stageStartMs > 0} {
+        set elapsedSec [format "%.2f" [expr {($nowMs - $stageStartMs) / 1000.0}]]
+        set dbg [expr {[info exists ::DebugThisScript] ? $::DebugThisScript : 0}]
+        DEBUG_MSG $dbg "Completed stage '$currentStage' in ${elapsedSec}s"
+    }
+
+    set currentStage $stageName
+    set stageStartMs $nowMs
+    WriteLogLine "STAGE" $stageName
+}
+
+proc ::LiberoUtils::FinalizeLogging {} {
+    variable currentStage
+    variable stageStartMs
+    variable runStartMs
+
+    EnterProc
+
+    set nowMs [SafeMillis]
+    if {$currentStage ne "" && $stageStartMs > 0} {
+        set stageSec [format "%.2f" [expr {($nowMs - $stageStartMs) / 1000.0}]]
+        set dbg [expr {[info exists ::DebugThisScript] ? $::DebugThisScript : 0}]
+        DEBUG_MSG $dbg "Completed stage '$currentStage' in ${stageSec}s"
+    }
+    set totalSec [format "%.2f" [expr {($nowMs - $runStartMs) / 1000.0}]]
+    set currentStage "Completed"
+    WriteLogLine "STAGE" "Build Flow Completed Successfully (Total Elapsed: ${totalSec}s)"
+}
+
+proc ::LiberoUtils::SummarizeArg {arg {maxLen 70}} {
+    set clean [regsub -all {\s+} [string trim $arg] " "]
+    if {[string length $clean] > $maxLen} {
+        return "[string range $clean 0 [expr {$maxLen - 4}]]..."
+    }
+    return $clean
+}
+
+proc ::LiberoUtils::FormatErrorStack {errStack} {
+    set lines {}
+    set idx 0
+    foreach {tag val} $errStack {
+        switch -exact -- $tag {
+            "INNER" {
+                lappend lines [format "  #%d \[INNER\] %s" $idx [SummarizeArg $val 140]]
+                incr idx
+            }
+            "CALL" {
+                set cmdName [lindex $val 0]
+                set shortArgs {}
+                foreach a [lrange $val 1 end] {
+                    lappend shortArgs [SummarizeArg $a 60]
+                }
+                set sig [string trim "$cmdName [join $shortArgs { }]"]
+                lappend lines [format "  #%d \[CALL \] %s" $idx $sig]
+                incr idx
+            }
+        }
+    }
+    return $lines
+}
+
+# Zero-dependency crash reporter: never calls WriteLogLine so logger errors cannot mask tracebacks
+proc ::LiberoUtils::EmergencyEmitLines {linesList} {
+    global mylog
+    foreach ln $linesList {
+        puts $ln
+    }
+    if {[info exists mylog] && $mylog ne "" && $mylog ne "stdout"} {
+        catch {
+            set logDir [file dirname $mylog]
+            if {![file isdirectory $logDir]} {
+                file mkdir $logDir
+            }
+            set fid [open $mylog a]
+            foreach ln $linesList {
+                puts $fid $ln
+            }
+            close $fid
+        }
+    }
+}
+
+proc ::LiberoUtils::LogErrorTrace {errMsg errOpts} {
+    global mylog
+    variable currentStage
+    variable lastEnteredProc
+    variable currentTop
+    variable failedSourcedChain
+    variable sourcedFileStack
+    variable runStartMs
+    variable logInitialized
+    variable earlyMessages
+
+    if {!$logInitialized && [llength $earlyMessages] > 0} {
+        if {[info exists mylog] && $mylog ne "" && $mylog ne "stdout"} {
+            AppendToLogFile [join $earlyMessages "\n"]
+        }
+        set earlyMessages {}
+        set logInitialized 1
+    }
+
+    set nowMs [SafeMillis]
+    set elapsedSec [expr {$runStartMs > 0 ? [format "%.2f" [expr {($nowMs - $runStartMs) / 1000.0}]] : "0.00"}]
+    set errCode [expr {[dict exists $errOpts -errorcode] ? [dict get $errOpts -errorcode] : "NONE"}]
+    set errInfo [expr {[dict exists $errOpts -errorinfo] ? [dict get $errOpts -errorinfo] : $::errorInfo}]
+    set activeFiles [expr {[llength $failedSourcedChain] > 0 ? $failedSourcedChain : $sourcedFileStack}]
+    set workDir ""
+    catch { set workDir [pwd] }
+
+    set outLines {}
+    lappend outLines "Error: ======================================================================"
+    lappend outLines "Error: FLOW ABORTED IN STAGE  : $currentStage (after ${elapsedSec}s)"
+    lappend outLines "Error: LAST PROCEDURE ENTERED : $lastEnteredProc"
+    lappend outLines "Error: ERROR MESSAGE          : $errMsg"
+    lappend outLines "Error: ERROR CODE             : $errCode"
+    lappend outLines "Error: WORKING DIRECTORY      : $workDir"
+
+    if {$currentTop ne ""} {
+        lappend outLines "Error: ACTIVE RECURSIVE TOP   : $currentTop"
+    }
+    if {[llength $activeFiles] > 0} {
+        lappend outLines "Error: SOURCED FILE CHAIN     : [join $activeFiles { -> }]"
+    }
+
+    if {[dict exists $errOpts -errorstack]} {
+        set stackLines {}
+        catch { set stackLines [FormatErrorStack [dict get $errOpts -errorstack]] }
+        if {[llength $stackLines] > 0} {
+            lappend outLines "Error: CALL STACK (innermost first):"
+            foreach sl $stackLines {
+                lappend outLines "Error: $sl"
+            }
+        }
+    }
+
+    lappend outLines "Error: FULL TCL TRACEBACK:"
+    foreach tbLine [split $errInfo "\n"] {
+        lappend outLines "Error:   $tbLine"
+    }
+    if {[info exists mylog] && $mylog ne "" && $mylog ne "stdout"} {
+        lappend outLines "Error: Full diagnostic trace saved to: $mylog"
+    }
+    lappend outLines "Error: ======================================================================"
+
+    EmergencyEmitLines $outLines
+}
+
+# ==============================================================================
 # CONFIGURATION SCHEMA & DICT HELPERS
 # ==============================================================================
 
 proc ::LiberoUtils::DefaultConfig {} {
     return {
         logging {
-            debug   0
-            logfile ""
+            debug            0
+            logfile          ""
+            debug_to_console 0
+            trace_procs      1
         }
         project {
             name           ""
@@ -129,7 +515,7 @@ proc ::LiberoUtils::DefaultConfig {} {
                 active_implementation      ""
                 auto_compile_point         ""
                 block_mode                 ""
-                cdc_min_regs               ""
+                cdc_min_regs               CDC_MIN_NUM_SYNC_REGS
                 cdc_report                 ""
                 clock_async                ""
                 clock_data                 ""
@@ -199,6 +585,141 @@ proc ::LiberoUtils::DefaultConfig {} {
     }
 }
 
+# Fix default cdc_min_regs back to empty string inside DefaultConfig
+namespace eval ::LiberoUtils {
+    proc DefaultConfig {} {
+        return {
+            logging {
+                debug            0
+                logfile          ""
+                debug_to_console 0
+                trace_procs      1
+            }
+            project {
+                name           ""
+                top_level      ""
+                vault_location ""
+                version_tested ""
+            }
+            device {
+                family                  ""
+                die                     ""
+                package                 ""
+                speed                   ""
+                part_range              ""
+                voltage                 ""
+                io_default_std          "LVCMOS 1.8V"
+                pll_supply              ""
+                vdd_ramp_time           ""
+                restrict_location_pins  1
+                reserve_migration_pins  1
+                restrict_probe_pins     0
+                restrict_spi_pins       0
+                sys_ctrl_suspend_mode   0
+            }
+            constraints {
+                derive    1
+                io        {}
+                floorplan {}
+                timing    {}
+            }
+            soc {
+                mss_cfg ""
+                hss_tag ""
+            }
+            testbench {
+                tcl_script     ""
+                sim_files      {}
+                stimuli_files  {}
+                stimuli_passed {}
+                modelsim {
+                    module_name     ""
+                    custom_do       ""
+                    include_do      ""
+                    log_all_signals ""
+                    time_unit       ""
+                    time_unit_base  ""
+                    precision       ""
+                    precision_base  ""
+                    runtime         ""
+                }
+            }
+            tools {
+                synthesize {
+                    active_implementation      ""
+                    auto_compile_point         ""
+                    block_mode                 ""
+                    cdc_min_regs               ""
+                    cdc_report                 ""
+                    clock_async                ""
+                    clock_data                 ""
+                    clock_gate_enable          ""
+                    clock_gate_thresh_global   ""
+                    clock_gate_thresh_row      ""
+                    clock_global               ""
+                    gb_count                   ""
+                    gb_max_rclkint_insertion   ""
+                    min_fanout_rclkint         ""
+                    ram_opt_power              ""
+                    retiming                   ""
+                    rom_to_logic               ""
+                    seq_shift_to_uram          ""
+                    synplify_options           ""
+                    synplify_tcl_file          ""
+                }
+                placeroute {
+                    timing_driven    ""
+                    power_driven     ""
+                    io_reg_combining ""
+                    gb_demotion      ""
+                    replication      ""
+                    effort_level     ""
+                    repair_min_delay ""
+                }
+                verifytiming {
+                    constraints_coverage                 ""
+                    format                               ""
+                    max_expanded_paths_timing            ""
+                    max_expanded_paths_violation         ""
+                    max_parallel_paths_timing            ""
+                    max_parallel_paths_violation         ""
+                    max_paths_interactive_report         ""
+                    max_paths_timing                     ""
+                    max_paths_violation                  ""
+                    max_timing_fast_hv_lt                ""
+                    max_timing_multi_corner              ""
+                    max_timing_slow_lv_ht                ""
+                    max_timing_slow_lv_lt                ""
+                    max_timing_violations_fast_hv_lt     ""
+                    max_timing_violations_multi_corner   ""
+                    max_timing_violations_slow_lv_ht     ""
+                    max_timing_violations_slow_lv_lt     ""
+                    min_timing_fast_hv_lt                ""
+                    min_timing_multi_corner              ""
+                    min_timing_slow_lv_ht                ""
+                    min_timing_slow_lv_lt                ""
+                    min_timing_violations_fast_hv_lt     ""
+                    min_timing_violations_multi_corner   ""
+                    min_timing_violations_slow_lv_ht     ""
+                    min_timing_violations_slow_lv_lt     ""
+                    slack_threshold_violation            ""
+                    smart_interactive                    ""
+                }
+            }
+            flow {
+                commands {}
+                hooks {
+                    pre_synth       ""
+                    post_synth      ""
+                    post_placeroute ""
+                    post_prog_data  ""
+                    post_prog_file  ""
+                }
+            }
+        }
+    }
+}
+
 proc ::LiberoUtils::CfgGet {cfgDict keyPath {default ""}} {
     if {[dict exists $cfgDict {*}$keyPath]} {
         return [dict get $cfgDict {*}$keyPath]
@@ -209,16 +730,22 @@ proc ::LiberoUtils::CfgGet {cfgDict keyPath {default ""}} {
 proc ::LiberoUtils::MergeWithSchema {schemaDict userDict {prefixPath {}}} {
     variable nestedDictPaths
 
+    set loc [expr {[llength $prefixPath] ? [join $prefixPath .] : "top-level"}]
+    if {![info complete $userDict]} {
+        error "Unbalanced braces or quotes in BuildCfg section '$loc'."
+    }
     if {[catch {set itemCount [llength $userDict]} err] || ($itemCount % 2) != 0} {
-        set loc [expr {[llength $prefixPath] ? [join $prefixPath .] : "top-level"}]
-        error "Invalid dictionary syntax in BuildCfg section '$loc' (unbalanced braces or odd key/value count)."
+        error "Invalid dictionary syntax in BuildCfg section '$loc' (odd key/value count; check for inline '#' comments or missing values)."
     }
 
     set merged $schemaDict
     dict for {k v} $userDict {
+        if {[string index $k 0] eq "#"} {
+            error "Inline '#' comment detected in BuildCfg section '$loc' near '$k'. Place '#' comments on their own line."
+        }
         set curPath [concat $prefixPath [list $k]]
         if {![dict exists $schemaDict $k]} {
-            puts "Warning: Unknown configuration key '[join $curPath .]' in BuildCfg (kept as-is)"
+            WARN_MSG "Unknown configuration key '[join $curPath .]' in BuildCfg (kept as-is)"
             dict set merged $k $v
         } elseif {$curPath in $nestedDictPaths} {
             set subSchema [dict get $schemaDict $k]
@@ -233,8 +760,12 @@ proc ::LiberoUtils::MergeWithSchema {schemaDict userDict {prefixPath {}}} {
 proc ::LiberoUtils::LoadConfiguration {cfg_file {src_dir "../src"}} {
     global DebugThisScript
     global mylog
+    variable logInitialized
 
+    set logInitialized 0
     set cfg_path [file normalize [file join $src_dir $cfg_file]]
+    EnterProc $cfg_path
+
     if {![file exists $cfg_path]} {
         error "Configuration file not found: $cfg_path"
     }
@@ -254,6 +785,10 @@ proc ::LiberoUtils::LoadConfiguration {cfg_file {src_dir "../src"}} {
     }
     set cleanBody [join $cleanLines "\n"]
 
+    if {![info complete $cleanBody]} {
+        error "Syntax error in $cfg_path: unbalanced braces '{...}' or quotes '\"...\"'."
+    }
+
     # Support either direct top-level dict keys OR 'set BuildCfg { ... }'
     if {![catch {llength $cleanBody} topLen] && $topLen == 3 && [lindex $cleanBody 0] eq "set"} {
         set userDict [lindex $cleanBody 2]
@@ -263,10 +798,21 @@ proc ::LiberoUtils::LoadConfiguration {cfg_file {src_dir "../src"}} {
 
     set cfg [MergeWithSchema [DefaultConfig] $userDict]
 
+    # Configure global logging target early so validation errors also know where to log
+    set dbgVal [string trim [CfgGet $cfg {logging debug} 0]]
+    set DebugThisScript [expr {$dbgVal eq "1" ? 1 : 0}]
+
+    set logVal [string trim [CfgGet $cfg {logging logfile} ""]]
+    if {$logVal eq ""} {
+        set mylog "stdout"
+    } else {
+        set mylog [file normalize $logVal]
+    }
+
     # Validate mandatory project.name
     set prjName [string trim [CfgGet $cfg {project name} ""]]
     if {$prjName eq ""} {
-        error "BuildCfg error: 'project.name' must not be empty."
+        error "BuildCfg error: 'project.name' must not be empty (in $cfg_path)."
     }
 
     # Validate timing constraint entries
@@ -276,27 +822,16 @@ proc ::LiberoUtils::LoadConfiguration {cfg_file {src_dir "../src"}} {
         }
     }
 
-    # Configure global logging state
-    set dbgVal [string trim [CfgGet $cfg {logging debug} 0]]
-    set DebugThisScript [expr {$dbgVal eq "1" ? 1 : 0}]
-
-    set logVal [string trim [CfgGet $cfg {logging logfile} ""]]
-    if {$logVal eq ""} {
-        set mylog "stdout"
-        puts "Info: Logging directed to stdout"
-    } else {
-        set mylog [file normalize $logVal]
-        puts "Info: Logging directed to $mylog"
-    }
-
     return $cfg
 }
 
 # ==============================================================================
-# WORKSPACE & LOGGING UTILITIES
+# WORKSPACE & DEBUG DUMP UTILITIES
 # ==============================================================================
 
 proc ::LiberoUtils::EnsureFolderStructure {iResourceDir} {
+    EnterProc $iResourceDir
+
     # Note: src/softconsole/hss is intentionally omitted so 'git subtree add' in PullHssSubtree succeeds
     set subDirs {
         ""
@@ -320,35 +855,21 @@ proc ::LiberoUtils::EnsureFolderStructure {iResourceDir} {
         set targetDir [file normalize [file join $iResourceDir $sub]]
         if {![file isdirectory $targetDir]} {
             file mkdir $targetDir
-            puts "Info: Created missing workspace folder: $targetDir"
+            INFO_MSG "Created missing workspace folder: $targetDir"
             incr createdCount
         }
     }
 
     if {$createdCount == 0} {
-        puts "Info: Workspace folder tree verified at $iResourceDir"
+        INFO_MSG "Workspace folder tree verified at $iResourceDir"
     } else {
-        puts "Info: Created $createdCount missing workspace folder(s) under $iResourceDir"
+        INFO_MSG "Created $createdCount missing workspace folder(s) under $iResourceDir"
     }
 }
 
 proc ::LiberoUtils::DeletePartialProject {iPrjName} {
-    global DebugThisScript
-    DEBUG_MSG $DebugThisScript "Entering [lindex [info level 0] 0]"
+    EnterProc $iPrjName
     file delete -force $iPrjName
-}
-
-proc ::LiberoUtils::DEBUG_MSG {iDebug iMsg} {
-    global mylog
-    if {$iDebug == 1} {
-        if {$mylog eq "stdout"} {
-            puts "Info: (DEBUG) $iMsg"
-        } else {
-            set fid [open $mylog a]
-            puts $fid "Info: (DEBUG) $iMsg"
-            close $fid
-        }
-    }
 }
 
 proc ::LiberoUtils::FlattenDictForDebug {d {prefix ""}} {
@@ -368,6 +889,8 @@ proc ::LiberoUtils::FlattenDictForDebug {d {prefix ""}} {
 
 proc ::LiberoUtils::DEBUG_DICT {iDebug dictVal {label "Dict"}} {
     global mylog
+    variable debugToConsole
+
     if {$iDebug != 1} {
         return
     }
@@ -387,25 +910,27 @@ proc ::LiberoUtils::DEBUG_DICT {iDebug dictVal {label "Dict"}} {
     }
     set maxl [expr {$maxl + [string length $label] + 2}]
 
-    if {$mylog eq "stdout"} {
-        foreach row $rows {
-            lassign $row k v
-            set nameStr [format "%s(%s)" $label $k]
-            puts stdout [format "%-*s = %s" $maxl $nameStr $v]
-        }
-    } else {
-        set fid [open $mylog a]
-        foreach row $rows {
-            lassign $row k v
-            set nameStr [format "%s(%s)" $label $k]
-            puts $fid [format "%-*s = %s" $maxl $nameStr $v]
-        }
-        close $fid
+    set formattedLines {}
+    foreach row $rows {
+        lassign $row k v
+        set nameStr [format "%s(%s)" $label $k]
+        lappend formattedLines [format "Info: (DEBUG) %-*s = %s" $maxl $nameStr $v]
+    }
+    set block [join $formattedLines "\n"]
+
+    set hasLogFile [expr {[info exists mylog] && $mylog ne "" && $mylog ne "stdout"}]
+    if {!$hasLogFile || $debugToConsole == 1} {
+        puts $block
+    }
+    if {$hasLogFile} {
+        AppendToLogFile $block
     }
 }
 
 proc ::LiberoUtils::DEBUG_ARRAY {iDebug a {pattern *}} {
     global mylog
+    variable debugToConsole
+
     upvar 1 $a array
     if {![array exists array]} {
         return -code error "\"$a\" isn't an array"
@@ -423,16 +948,18 @@ proc ::LiberoUtils::DEBUG_ARRAY {iDebug a {pattern *}} {
     }
     set maxl [expr {$maxl + [string length $a] + 2}]
 
-    if {$mylog eq "stdout"} {
-        foreach name $names {
-            puts stdout [format "%-*s = %s" $maxl "${a}(${name})" $array($name)]
-        }
-    } else {
-        set fid [open $mylog a]
-        foreach name $names {
-            puts $fid [format "%-*s = %s" $maxl "${a}(${name})" $array($name)]
-        }
-        close $fid
+    set formattedLines {}
+    foreach name $names {
+        lappend formattedLines [format "Info: (DEBUG) %-*s = %s" $maxl "${a}(${name})" $array($name)]
+    }
+    set block [join $formattedLines "\n"]
+
+    set hasLogFile [expr {[info exists mylog] && $mylog ne "" && $mylog ne "stdout"}]
+    if {!$hasLogFile || $debugToConsole == 1} {
+        puts $block
+    }
+    if {$hasLogFile} {
+        AppendToLogFile $block
     }
 }
 
@@ -442,62 +969,64 @@ proc ::LiberoUtils::DEBUG_ARRAY {iDebug a {pattern *}} {
 
 proc ::LiberoUtils::CheckVault {iCfgDict iDefaultVault} {
     global DebugThisScript
-    DEBUG_MSG $DebugThisScript "Entering [lindex [info level 0] 0]"
+    EnterProc
 
     set vaultLoc [string trim [CfgGet $iCfgDict {project vault_location} ""]]
-    DEBUG_MSG $DebugThisScript "INFO: Vault Location '$vaultLoc' | Default '$iDefaultVault'"
+    DEBUG_MSG $DebugThisScript "Vault Location '$vaultLoc' | Default '$iDefaultVault'"
 
-    if {$vaultLoc ne "" && $vaultLoc ne $iDefaultVault} {
+    if {$vaultLoc ne "" && [file normalize $vaultLoc] ne [file normalize $iDefaultVault]} {
+        INFO_MSG "Changing vault location to: $vaultLoc"
         change_vault_location -location $vaultLoc
     } else {
-        DEBUG_MSG $DebugThisScript "INFO: Vault Location matches default or is unspecified"
+        INFO_MSG "Vault location matches default or is unspecified"
     }
 }
 
 proc ::LiberoUtils::CheckWinPathLength {OsType} {
-    global DebugThisScript
-    DEBUG_MSG $DebugThisScript "Entering [lindex [info level 0] 0]"
+    EnterProc "OS=$OsType"
 
-    puts "Info: Checking Path Length"
+    set curLen [string length [pwd]]
+    INFO_MSG "Checking Windows path length ($curLen chars)"
     if {$OsType eq "Windows"} {
-        if {[string length [pwd]] < 90} {
-            puts "Info: Project path length ok."
+        if {$curLen < 90} {
+            INFO_MSG "Project path length ok."
         } else {
-            error "Path to project ([pwd]) is too long (>= 90 chars). Please reduce path length/depth and try again."
+            error "Path to project ([pwd]) is too long ($curLen >= 90 chars). Please reduce path length/depth and try again."
         }
     }
 }
 
 proc ::LiberoUtils::CheckLiberoVersion {iCfgDict} {
-    global DebugThisScript
-    DEBUG_MSG $DebugThisScript "Entering [lindex [info level 0] 0]"
+    EnterProc
 
-    puts "Info: Checking Libero Version"
+    INFO_MSG "Checking Libero version"
     set testedVersion [string trim [CfgGet $iCfgDict {project version_tested} ""]]
 
     if {$testedVersion ne ""} {
         set execpath [file normalize [info nameofexecutable]]
-        set libero_release [split [get_libero_version] .]
-        set libero_Testrelease [split $testedVersion .]
+        set rawDetected [string trimleft [string trim [get_libero_version]] "vV"]
+        set rawTested   [string trimleft $testedVersion "vV"]
+        set libero_release [split $rawDetected .]
+        set libero_Testrelease [split $rawTested .]
 
-        puts "Libero $libero_release detected."
+        INFO_MSG "Libero $rawDetected detected (tested target: $testedVersion)"
         if {[lindex $libero_release 0] eq [lindex $libero_Testrelease 0] &&
             [lindex $libero_release 1] eq [lindex $libero_Testrelease 1]} {
-            puts "Info: Libero version compatibility successfully tested"
+            INFO_MSG "Libero version compatibility verified"
         } else {
-            error "Incorrect Libero version $libero_release detected (executable: $execpath).\nDesign was tested on $testedVersion (set project.version_tested to \"\" in BuildCfg to bypass)."
+            error "Incorrect Libero version $rawDetected detected (executable: $execpath). Design was tested on $testedVersion (set project.version_tested to \"\" in BuildCfg to bypass)."
         }
     }
 }
 
 proc ::LiberoUtils::SearchCores {iStartFolder iRelSearchFolder} {
     global DebugThisScript
-    DEBUG_MSG $DebugThisScript "Entering [lindex [info level 0] 0]"
+    EnterProc $iRelSearchFolder
 
     set matchCoreList {}
     set relPath [file join $iRelSearchFolder components]
     set compList [glob -dir $relPath -nocomplain *.tcl]
-    DEBUG_MSG $DebugThisScript "CompList: $compList"
+    DEBUG_MSG $DebugThisScript "Component scripts found ([llength $compList]): $compList"
 
     foreach file $compList {
         set fd [open $file r]
@@ -507,16 +1036,17 @@ proc ::LiberoUtils::SearchCores {iStartFolder iRelSearchFolder} {
         if {[regexp -- {-core_vlnv \{\(([\w:.]+)\)\}} $filecontent matchCore sub1]} {
             if {$sub1 ne "" && $sub1 ni $matchCoreList} {
                 lappend matchCoreList $sub1
-                DEBUG_MSG $DebugThisScript "Added Core: $sub1"
+                DEBUG_MSG $DebugThisScript "Discovered catalog core: $sub1 (in [file tail $file])"
             }
         }
     }
+    INFO_MSG "Discovered [llength $matchCoreList] unique catalog core(s)"
     return $matchCoreList
 }
 
 proc ::LiberoUtils::AssociateRepo {iCore2ndID} {
     global DebugThisScript
-    DEBUG_MSG $DebugThisScript "Entering [lindex [info level 0] 0]"
+    EnterProc $iCore2ndID
 
     switch -exact -- $iCore2ndID {
         "SystemBuilder" { set repoName "SgCore" }
@@ -530,16 +1060,16 @@ proc ::LiberoUtils::AssociateRepo {iCore2ndID} {
 
 proc ::LiberoUtils::DownloadCores {iCore2Download} {
     global DebugThisScript
-    DEBUG_MSG $DebugThisScript "Entering [lindex [info level 0] 0]"
+    EnterProc "[llength $iCore2Download] core(s)"
 
     foreach core $iCore2Download {
         lassign [split $core :] vendor coreClass coreIp coreVersion
         set repoFolder [AssociateRepo $coreClass]
-        puts "---------------------------------Info:$repoFolder"
-        DEBUG_MSG $DebugThisScript "CoreClass=$coreClass RepoFolder=$repoFolder"
+        DEBUG_MSG $DebugThisScript "Core=$core | RepoFolder=$repoFolder"
 
         # SystemBuilder itself is not downloadable
         if {$coreIp ne "SystemBuilder"} {
+            INFO_MSG "Ensuring core in vault: $core (repo: $repoFolder)"
             download_core -vlnv $core -location "www.microchip-ip.com/repositories/$repoFolder"
         }
     }
@@ -550,16 +1080,17 @@ proc ::LiberoUtils::DownloadCores {iCore2Download} {
 # ==============================================================================
 
 proc ::LiberoUtils::PrintHelp {} {
-    puts "************************ Valid Params case insensitive (family,die,package,speed,voltage,range) ************************"
-    puts "************************ Usage -> Param1:Value1 Param2:Value2 Variable1 ************************"
-    puts "************************ Example -> family:PolarFire die:MPF300T package:FCVG484 ************************"
+    EnterProc
+    INFO_MSG "Valid CLI Params (case-insensitive): family, die, package, speed, voltage, range"
+    INFO_MSG "Usage   -> Param1:Value1 Param2:Value2 Variable1"
+    INFO_MSG "Example -> family:PolarFire die:MPF300T package:FCVG484"
 }
 
 proc ::LiberoUtils::ParseArguments {} {
     global DebugThisScript
-    DEBUG_MSG $DebugThisScript "Entering [lindex [info level 0] 0]"
+    EnterProc "argc=$::argc"
 
-    puts "Info: Parsing Arguments"
+    INFO_MSG "Parsing script arguments"
     set paramsDict [dict create]
     set variablesList {}
 
@@ -569,21 +1100,21 @@ proc ::LiberoUtils::ParseArguments {} {
             if {[string match "*:*" $arg]} {
                 lassign [split $arg ":"] parName parVal
                 switch -nocase -- $parName {
-                    "family"      { dict set paramsDict family $parVal;      puts "Info: Setting FAMILY_ID to $parVal" }
-                    "die"         { dict set paramsDict die $parVal;         puts "Info: Setting DIE_ID to $parVal" }
-                    "package"     { dict set paramsDict package $parVal;     puts "Info: Setting PACKAGE_ID to $parVal" }
-                    "speed"       { dict set paramsDict speed $parVal;       puts "Info: Setting SPEED_ID to $parVal" }
+                    "family"      { dict set paramsDict family $parVal;      INFO_MSG "CLI override FAMILY_ID = $parVal" }
+                    "die"         { dict set paramsDict die $parVal;         INFO_MSG "CLI override DIE_ID = $parVal" }
+                    "package"     { dict set paramsDict package $parVal;     INFO_MSG "CLI override PACKAGE_ID = $parVal" }
+                    "speed"       { dict set paramsDict speed $parVal;       INFO_MSG "CLI override SPEED_ID = $parVal" }
                     "voltage"     -
-                    "die_voltage" { dict set paramsDict die_voltage $parVal; puts "Info: Setting DIE_VOLTAGE_ID to $parVal" }
-                    "range"       { dict set paramsDict range $parVal;       puts "Info: Setting PART_RANGE_ID to $parVal" }
+                    "die_voltage" { dict set paramsDict die_voltage $parVal; INFO_MSG "CLI override DIE_VOLTAGE_ID = $parVal" }
+                    "range"       { dict set paramsDict range $parVal;       INFO_MSG "CLI override PART_RANGE_ID = $parVal" }
                     default {
                         PrintHelp
-                        error "Configuration parameter '$parName' not recognized."
+                        error "Configuration parameter '$parName' (from argument '$arg') not recognized."
                     }
                 }
             } else {
                 lappend variablesList $arg
-                puts "Info: Adding '$arg' to VariablesList"
+                INFO_MSG "Added CLI flag '$arg' to VariablesList"
             }
         }
 
@@ -594,17 +1125,15 @@ proc ::LiberoUtils::ParseArguments {} {
             }
         }
     } else {
-        puts "Warning: No command line arguments passed... using BuildCfg / Defaults."
+        WARN_MSG "No command line arguments passed; using BuildCfg / Default device settings."
     }
 
     return [list $paramsDict $variablesList]
 }
 
 proc ::LiberoUtils::CheckSpecificKit {iParamsDict iVariables} {
-    global DebugThisScript
-    DEBUG_MSG $DebugThisScript "Entering [lindex [info level 0] 0]"
+    EnterProc "$iVariables"
 
-    puts "Info: Checking available kit configuration"
     set paramsDict $iParamsDict
 
     if {"ICICLE_KIT" in $iVariables} {
@@ -616,7 +1145,7 @@ proc ::LiberoUtils::CheckSpecificKit {iParamsDict iVariables} {
             die_voltage 1.05
             range       EXT
         }]
-        puts "Info: Setting project for Icicle Kit Overriding Selective Option"
+        INFO_MSG "Applied ICICLE_KIT preset overrides"
     } elseif {"KIT300T" in $iVariables} {
         set paramsDict [dict merge $paramsDict {
             family      PolarFire
@@ -626,7 +1155,7 @@ proc ::LiberoUtils::CheckSpecificKit {iParamsDict iVariables} {
             die_voltage 1.0
             range       IND
         }]
-        puts "Info: Setting project for KIT300T Overriding Selective Option"
+        INFO_MSG "Applied KIT300T preset overrides"
     } elseif {"SPLASHKIT" in $iVariables} {
         set paramsDict [dict merge $paramsDict {
             family      PolarFire
@@ -636,7 +1165,7 @@ proc ::LiberoUtils::CheckSpecificKit {iParamsDict iVariables} {
             die_voltage 1.0
             range       EXT
         }]
-        puts "Info: Setting project for SPLASHKIT Overriding Selective Option"
+        INFO_MSG "Applied SPLASHKIT preset overrides"
     }
 
     return $paramsDict
@@ -645,22 +1174,22 @@ proc ::LiberoUtils::CheckSpecificKit {iParamsDict iVariables} {
 proc ::LiberoUtils::ResolveDeviceParam {paramsDict cfgDict paramKey cfgKey fallbackVal label} {
     if {[dict exists $paramsDict $paramKey] && [string trim [dict get $paramsDict $paramKey]] ne ""} {
         set val [string trim [dict get $paramsDict $paramKey]]
-        puts "Info: Creating project with $label $val"
+        INFO_MSG "Using CLI/Kit $label = $val"
         return $val
     }
     set cfgVal [string trim [CfgGet $cfgDict [list device $cfgKey] ""]]
     if {$cfgVal ne ""} {
+        set dbg [expr {[info exists ::DebugThisScript] ? $::DebugThisScript : 0}]
+        DEBUG_MSG $dbg "Using BuildCfg device.$cfgKey ($label) = $cfgVal"
         return $cfgVal
     }
-    puts "Info: No $label specified in CLI or BuildCfg... Defaulting to $fallbackVal"
+    INFO_MSG "No $label specified in CLI or BuildCfg; defaulting to $fallbackVal"
     return $fallbackVal
 }
 
 proc ::LiberoUtils::CreateNewProject {iParamsDict iPRJPATH iCfgDict} {
-    global DebugThisScript
-    DEBUG_MSG $DebugThisScript "Entering [lindex [info level 0] 0]"
+    EnterProc $iPRJPATH
 
-    puts "Info: Creating New Project"
     set paramsDict $iParamsDict
 
     set familyId  [ResolveDeviceParam $paramsDict $iCfgDict family      family     "PolarFire" "FAMILY_ID"]
@@ -679,22 +1208,24 @@ proc ::LiberoUtils::CreateNewProject {iParamsDict iPRJPATH iCfgDict} {
     dict set paramsDict range       $rangeId
 
     if {[file isdirectory $iPRJPATH]} {
-        puts "Warning: build directory already exists, closing project and deleting previous build..."
+        WARN_MSG "Build directory already exists ($iPRJPATH); closing any open project and cleaning previous build..."
         if {[catch {close_project} err]} {
-            puts "Info: Project not opened... deleting only (safe to ignore close_project message)"
+            INFO_MSG "No project currently open in Libero; deleting previous build directory."
             after 3000 ms
         }
         file delete -force $iPRJPATH
     }
 
-    set prjName     [CfgGet $iCfgDict {project name}]
-    set ioDeftStd   [CfgGet $iCfgDict {device io_default_std} "LVCMOS 1.8V"]
-    set pllSupply   [CfgGet $iCfgDict {device pll_supply} ""]
-    set vddRamp     [CfgGet $iCfgDict {device vdd_ramp_time} ""]
-    set resMigPins  [CfgGet $iCfgDict {device reserve_migration_pins} 1]
-    set resPrbPins  [CfgGet $iCfgDict {device restrict_probe_pins} 0]
-    set resSpiPins  [CfgGet $iCfgDict {device restrict_spi_pins} 0]
-    set sysSuspend  [CfgGet $iCfgDict {device sys_ctrl_suspend_mode} 0]
+    set prjName    [CfgGet $iCfgDict {project name}]
+    set ioDeftStd  [CfgGet $iCfgDict {device io_default_std} "LVCMOS 1.8V"]
+    set pllSupply  [CfgGet $iCfgDict {device pll_supply} ""]
+    set vddRamp    [CfgGet $iCfgDict {device vdd_ramp_time} ""]
+    set resMigPins [CfgGet $iCfgDict {device reserve_migration_pins} 1]
+    set resPrbPins [CfgGet $iCfgDict {device restrict_probe_pins} 0]
+    set resSpiPins [CfgGet $iCfgDict {device restrict_spi_pins} 0]
+    set sysSuspend [CfgGet $iCfgDict {device sys_ctrl_suspend_mode} 0]
+
+    INFO_MSG "Creating Libero project '$prjName' at $iPRJPATH ($familyId / $dieId / $packageId / $speedId)"
 
     new_project \
         -location $iPRJPATH \
@@ -731,32 +1262,33 @@ proc ::LiberoUtils::CreateNewProject {iParamsDict iPRJPATH iCfgDict} {
 proc ::LiberoUtils::SourceRecursiveTcl {iMainScriptFolder iSrcFilesFolder} {
     global DebugThisScript
     variable currentTop
-    DEBUG_MSG $DebugThisScript "Entering [lindex [info level 0] 0]"
+    EnterProc $iSrcFilesFolder
 
     set topLevelList {}
     cd $iSrcFilesFolder
     try {
         set tclList [glob -nocomplain *.tcl]
-        DEBUG_MSG $DebugThisScript "Tcl scripts found: $tclList"
+        DEBUG_MSG $DebugThisScript "Tcl scripts in $iSrcFilesFolder: $tclList"
         if {[llength $tclList] == 0} {
-            error "No .tcl files available in $iSrcFilesFolder; please export the hierarchical Tcl there."
+            error "No .tcl files available in $iSrcFilesFolder; please export the hierarchical *_recursive.tcl script there."
         }
 
         foreach s $tclList {
             if {[regexp {^(.+)_recursive\.tcl$} $s -> topName]} {
-                puts "Info: Sourcing $s"
+                INFO_MSG "Sourcing hierarchical Tcl: $s (top module: $topName)"
                 set currentTop $s
                 source $s
-                puts "Info: Sourced $s"
+                INFO_MSG "Completed sourcing: $s"
                 lappend topLevelList $topName
             }
         }
 
         if {[llength $topLevelList] == 0} {
-            error "No *_recursive.tcl script found among: $tclList"
+            error "No *_recursive.tcl script found in $iSrcFilesFolder (files present: $tclList)"
         }
-        DEBUG_MSG $DebugThisScript "TopLevelList: $topLevelList"
+        DEBUG_MSG $DebugThisScript "Discovered recursive top levels: $topLevelList"
     } finally {
+        set currentTop ""
         cd $iMainScriptFolder
     }
 
@@ -764,15 +1296,14 @@ proc ::LiberoUtils::SourceRecursiveTcl {iMainScriptFolder iSrcFilesFolder} {
 }
 
 proc ::LiberoUtils::PickTopLevel {iCfgDict iTopList} {
-    global DebugThisScript
-    DEBUG_MSG $DebugThisScript "Entering [lindex [info level 0] 0]"
+    EnterProc "$iTopList"
 
     set desiredTop [string trim [CfgGet $iCfgDict {project top_level} ""]]
     if {$desiredTop eq ""} {
         error "Multiple top levels found ($iTopList), and 'project.top_level' is empty in BuildCfg."
     }
     if {$desiredTop ni $iTopList} {
-        error "Desired top level '$desiredTop' not found in available list: $iTopList"
+        error "Desired top level '$desiredTop' (from project.top_level) not found in available list: $iTopList"
     }
     return $desiredTop
 }
@@ -782,7 +1313,8 @@ proc ::LiberoUtils::PickTopLevel {iCfgDict iTopList} {
 # ==============================================================================
 
 proc ::LiberoUtils::CollectListConstraints {iCfgDict subKey label} {
-    global DebugThisScript
+    EnterProc "$label (constraints.$subKey)"
+
     set rawList [CfgGet $iCfgDict [list constraints $subKey] {}]
     set result {}
     foreach item $rawList {
@@ -792,15 +1324,16 @@ proc ::LiberoUtils::CollectListConstraints {iCfgDict subKey label} {
         }
     }
     if {[llength $result] == 0} {
-        puts "Info: No $label CONSTRAINTS specified... you can add files in constraints/ and list them under constraints.$subKey in BuildCfg"
+        INFO_MSG "No $label constraints specified (constraints.$subKey is empty)"
     } else {
-        puts "Info: Loading [llength $result] $label constraint file(s): $result"
+        INFO_MSG "Loading [llength $result] $label constraint file(s): $result"
     }
     return $result
 }
 
 proc ::LiberoUtils::CollectSDCConstraints {iCfgDict} {
-    global DebugThisScript
+    EnterProc
+
     set entries [CfgGet $iCfgDict {constraints timing} {}]
     set synList {}
     set parList {}
@@ -814,15 +1347,18 @@ proc ::LiberoUtils::CollectSDCConstraints {iCfgDict} {
         set rawTools [CfgGet $entry {tools} {}]
         set joinedTools [string toupper [join $rawTools ""]]
 
+        if {$joinedTools eq ""} {
+            WARN_MSG "Timing constraint '$fname' has an empty 'tools' list and will not be associated with S, P, or V"
+        }
         if {[string first "S" $joinedTools] != -1} { lappend synList $fname }
         if {[string first "P" $joinedTools] != -1} { lappend parList $fname }
         if {[string first "V" $joinedTools] != -1} { lappend timList $fname }
     }
 
     if {[llength $synList] == 0 && [llength $parList] == 0 && [llength $timList] == 0} {
-        puts "Info: No TIMING CONSTRAINTS specified... you can add files in constraints/ and list them under constraints.timing in BuildCfg"
+        INFO_MSG "No TIMING constraints specified (constraints.timing is empty)"
     } else {
-        puts "Info: Loaded SDC constraints (SYN: $synList | PAR: $parList | VER: $timList)"
+        INFO_MSG "Loaded SDC constraints (SYN: $synList | PAR: $parList | VER: $timList)"
     }
 
     return [list $synList $parList $timList]
@@ -830,28 +1366,40 @@ proc ::LiberoUtils::CollectSDCConstraints {iCfgDict} {
 
 proc ::LiberoUtils::LoadConstraints {iCfgDict iConstraintPath iBuildDir iTopLib} {
     global DebugThisScript
-    DEBUG_MSG $DebugThisScript "Entering [lindex [info level 0] 0]"
+    EnterProc $iTopLib
 
     set pdc_par_filelist [CollectListConstraints $iCfgDict io "IOCON"]
     lassign [CollectSDCConstraints $iCfgDict] sdc_syn_filelist sdc_par_filelist sdc_tim_filelist
     set fpc_par_filelist [CollectListConstraints $iCfgDict floorplan "FPCON"]
 
-    # Build deduplicated import arguments preserving priority order
+    # Build deduplicated import arguments and verify constraint files exist on disk
     set importArgs {}
     foreach fname $pdc_par_filelist {
-        lappend importArgs -io_pdc [file join $iConstraintPath $fname]
+        set fpath [file join $iConstraintPath $fname]
+        if {![file exists $fpath]} {
+            error "IO constraint file not found: $fpath (configured in constraints.io)"
+        }
+        lappend importArgs -io_pdc $fpath
     }
 
     set seenSdc [dict create]
     foreach fname [concat $sdc_syn_filelist $sdc_par_filelist $sdc_tim_filelist] {
         if {![dict exists $seenSdc $fname]} {
             dict set seenSdc $fname 1
-            lappend importArgs -sdc [file join $iConstraintPath $fname]
+            set fpath [file join $iConstraintPath $fname]
+            if {![file exists $fpath]} {
+                error "Timing constraint file not found: $fpath (configured in constraints.timing)"
+            }
+            lappend importArgs -sdc $fpath
         }
     }
 
     foreach fname $fpc_par_filelist {
-        lappend importArgs -fp_pdc [file join $iConstraintPath $fname]
+        set fpath [file join $iConstraintPath $fname]
+        if {![file exists $fpath]} {
+            error "Floorplan constraint file not found: $fpath (configured in constraints.floorplan)"
+        }
+        lappend importArgs -fp_pdc $fpath
     }
 
     if {[llength $importArgs] > 0} {
@@ -862,13 +1410,13 @@ proc ::LiberoUtils::LoadConstraints {iCfgDict iConstraintPath iBuildDir iTopLib}
     # Organize PLACEROUTE constraints
     set parArgs {}
     foreach fname $sdc_par_filelist {
-        lappend parArgs -file [file join $iBuildDir constraint $fname]
+        lappend parArgs -file [file join $iBuildDir constraint [file tail $fname]]
     }
     foreach fname $pdc_par_filelist {
-        lappend parArgs -file [file join $iBuildDir constraint io $fname]
+        lappend parArgs -file [file join $iBuildDir constraint io [file tail $fname]]
     }
     foreach fname $fpc_par_filelist {
-        lappend parArgs -file [file join $iBuildDir constraint fp $fname]
+        lappend parArgs -file [file join $iBuildDir constraint fp [file tail $fname]]
     }
     if {[llength $parArgs] > 0} {
         DEBUG_MSG $DebugThisScript "organize_tool_files PLACEROUTE: $parArgs"
@@ -878,7 +1426,7 @@ proc ::LiberoUtils::LoadConstraints {iCfgDict iConstraintPath iBuildDir iTopLib}
     # Organize SYNTHESIZE constraints
     set synArgs {}
     foreach fname $sdc_syn_filelist {
-        lappend synArgs -file [file join $iBuildDir constraint $fname]
+        lappend synArgs -file [file join $iBuildDir constraint [file tail $fname]]
     }
     if {[llength $synArgs] > 0} {
         DEBUG_MSG $DebugThisScript "organize_tool_files SYNTHESIZE: $synArgs"
@@ -888,7 +1436,7 @@ proc ::LiberoUtils::LoadConstraints {iCfgDict iConstraintPath iBuildDir iTopLib}
     # Organize VERIFYTIMING constraints
     set verArgs {}
     foreach fname $sdc_tim_filelist {
-        lappend verArgs -file [file join $iBuildDir constraint $fname]
+        lappend verArgs -file [file join $iBuildDir constraint [file tail $fname]]
     }
     if {[llength $verArgs] > 0} {
         DEBUG_MSG $DebugThisScript "organize_tool_files VERIFYTIMING: $verArgs"
@@ -897,22 +1445,22 @@ proc ::LiberoUtils::LoadConstraints {iCfgDict iConstraintPath iBuildDir iTopLib}
 }
 
 proc ::LiberoUtils::LoadRefKitConstraints {iVariables} {
-    global DebugThisScript
-    DEBUG_MSG $DebugThisScript "Entering [lindex [info level 0] 0]"
+    EnterProc "$iVariables"
 
     if {"SPLASHKIT" in $iVariables} {
+        INFO_MSG "Importing reference SPLASHKIT pinout constraint (SplashRefPinout.pdc)"
         import_files -convert_EDN_to_HDL 0 -io_pdc "SplashRefPinout.pdc"
     }
 }
 
 proc ::LiberoUtils::DeriveConstraints {iCfgDict} {
-    global DebugThisScript
-    DEBUG_MSG $DebugThisScript "Entering [lindex [info level 0] 0]"
+    EnterProc
 
     if {[CfgGet $iCfgDict {constraints derive} 0] == 1} {
+        INFO_MSG "Deriving SDC constraints (derive_constraints_sdc)"
         derive_constraints_sdc
     } else {
-        puts "Info: Not deriving constraints"
+        INFO_MSG "Skipping derive_constraints_sdc (constraints.derive = 0)"
     }
 }
 
@@ -947,13 +1495,13 @@ proc ::LiberoUtils::RGlob {dirlist globlist} {
 
 proc ::LiberoUtils::FindTbName {iTbTcl} {
     global DebugThisScript
-    DEBUG_MSG $DebugThisScript "Entering [lindex [info level 0] 0]"
+    EnterProc $iTbTcl
 
     set fd [open $iTbTcl r]
     set filecontent [read $fd 1048576]
     close $fd
 
-    if {![regexp -line {^new_testbench_file_for_design(?::.*)? -name \{([^\}]+)\}} $filecontent -> tbName]} {
+    if {![regexp -line {^new_testbench_file_for_design(?::.*)?\s+-name\s+\{([^\}]+)\}} $filecontent -> tbName]} {
         error "Could not extract testbench component name from $iTbTcl"
     }
     DEBUG_MSG $DebugThisScript "TbName = $tbName"
@@ -962,7 +1510,7 @@ proc ::LiberoUtils::FindTbName {iTbTcl} {
 
 proc ::LiberoUtils::FindTbComponents {iBuildDir} {
     global DebugThisScript
-    DEBUG_MSG $DebugThisScript "Entering [lindex [info level 0] 0]"
+    EnterProc $iBuildDir
 
     set simCompDir [file join $iBuildDir component Actel Simulation]
     if {![file isdirectory $simCompDir]} {
@@ -976,20 +1524,20 @@ proc ::LiberoUtils::FindTbComponents {iBuildDir} {
 }
 
 proc ::LiberoUtils::GenerateTclTestbench {iCfgDict iResourceDir iBuildDir iTopLevel} {
-    global DebugThisScript
-    DEBUG_MSG $DebugThisScript "Entering [lindex [info level 0] 0]"
+    EnterProc $iTopLevel
 
     set tbScript [string trim [CfgGet $iCfgDict {testbench tcl_script} ""]]
     if {$tbScript eq ""} {
-        puts "Info: No testbench.tcl_script specified in BuildCfg"
+        INFO_MSG "No testbench.tcl_script specified in BuildCfg"
         return
     }
 
     set fname [file join $iResourceDir $tbScript]
     if {![file exists $fname]} {
-        error "Testbench Tcl script not found: $fname"
+        error "Testbench Tcl script not found: $fname (configured in testbench.tcl_script)"
     }
 
+    INFO_MSG "Sourcing SmartDesign testbench script: $fname"
     source $fname
     set tbname [FindTbName $fname]
     generate_component -component_name $tbname -recursive 0
@@ -997,7 +1545,7 @@ proc ::LiberoUtils::GenerateTclTestbench {iCfgDict iResourceDir iBuildDir iTopLe
     set ioCompList [FindTbComponents $iBuildDir]
     set compDir [file join $iBuildDir component work $tbname]
     if {![file isdirectory $compDir]} {
-        error "Missing testbench component directory: $compDir"
+        error "Missing generated testbench component directory: $compDir"
     }
 
     set tbHdlFound ""
@@ -1009,7 +1557,7 @@ proc ::LiberoUtils::GenerateTclTestbench {iCfgDict iResourceDir iBuildDir iTopLe
         }
     }
     if {$tbHdlFound eq ""} {
-        error "Generated testbench HDL file not found in $compDir"
+        error "Generated testbench HDL file (${tbname}.v/.vhd/.sv) not found in $compDir"
     }
     lappend ioCompList $tbHdlFound
 
@@ -1025,7 +1573,7 @@ proc ::LiberoUtils::GenerateTclTestbench {iCfgDict iResourceDir iBuildDir iTopLe
 
 proc ::LiberoUtils::GenerateSimTestbench {iCfgDict iResourceDir iBuildDir iTopLevel} {
     global DebugThisScript
-    DEBUG_MSG $DebugThisScript "Entering [lindex [info level 0] 0]"
+    EnterProc $iTopLevel
 
     set simFiles [CfgGet $iCfgDict {testbench sim_files} {}]
     set importArgs {}
@@ -1038,21 +1586,26 @@ proc ::LiberoUtils::GenerateSimTestbench {iCfgDict iResourceDir iBuildDir iTopLe
         if {$ext in {v sv hdl vhd}} {
             error "HDL file '$fTrim' listed in testbench.sim_files; move HDL stimulus files to testbench.stimuli_files."
         }
-        lappend importArgs -simulation [file join $iResourceDir simulation $fTrim]
+        set fpath [file join $iResourceDir simulation $fTrim]
+        if {![file exists $fpath]} {
+            error "Simulation file not found: $fpath (configured in testbench.sim_files)"
+        }
+        lappend importArgs -simulation $fpath
     }
 
     if {[llength $importArgs] == 0} {
-        puts "Info: No testbench.sim_files specified in BuildCfg"
+        INFO_MSG "No testbench.sim_files specified in BuildCfg"
         return
     }
 
-    DEBUG_MSG $DebugThisScript "Importing sim_files: $importArgs"
+    INFO_MSG "Importing non-HDL simulation files"
+    DEBUG_MSG $DebugThisScript "import_files -convert_EDN_to_HDL 0 -library {work} $importArgs"
     import_files -convert_EDN_to_HDL 0 -library {work} {*}$importArgs
 }
 
 proc ::LiberoUtils::GenerateStimuliTestbench {iCfgDict iResourceDir iBuildDir iTopLevel} {
     global DebugThisScript
-    DEBUG_MSG $DebugThisScript "Entering [lindex [info level 0] 0]"
+    EnterProc $iTopLevel
 
     set stimFiles  [CfgGet $iCfgDict {testbench stimuli_files} {}]
     set passedList [CfgGet $iCfgDict {testbench stimuli_passed} {}]
@@ -1069,22 +1622,27 @@ proc ::LiberoUtils::GenerateStimuliTestbench {iCfgDict iResourceDir iBuildDir iT
         if {$ext ni {v sv hdl vhd svp}} {
             error "Non-HDL file '$fTrim' listed in testbench.stimuli_files; move non-HDL files to testbench.sim_files."
         }
-        lappend importArgs -stimulus [file join $resourceStimDir $fTrim]
+        set fpath [file join $resourceStimDir $fTrim]
+        if {![file exists $fpath]} {
+            error "Stimulus file not found: $fpath (configured in testbench.stimuli_files)"
+        }
+        lappend importArgs -stimulus $fpath
     }
 
     if {[llength $importArgs] == 0} {
-        puts "Info: No testbench.stimuli_files specified in BuildCfg"
+        INFO_MSG "No testbench.stimuli_files specified in BuildCfg"
         return
     }
 
-    DEBUG_MSG $DebugThisScript "Importing stimuli_files: $importArgs"
+    INFO_MSG "Importing HDL stimulus files"
+    DEBUG_MSG $DebugThisScript "import_files -convert_EDN_to_HDL 0 -library {work} $importArgs"
     import_files -convert_EDN_to_HDL 0 -library {work} {*}$importArgs
 
     set orgArgs {}
     foreach p $passedList {
         set pTrim [string trim $p]
         if {$pTrim ne ""} {
-            lappend orgArgs -file [file join $buildStimDir $pTrim]
+            lappend orgArgs -file [file join $buildStimDir [file tail $pTrim]]
         }
     }
 
@@ -1098,7 +1656,7 @@ proc ::LiberoUtils::GenerateStimuliTestbench {iCfgDict iResourceDir iBuildDir iT
 
 proc ::LiberoUtils::GenerateModelsimOptions {iCfgDict iResourceDir iBuildDir iTopLevel} {
     global DebugThisScript
-    DEBUG_MSG $DebugThisScript "Entering [lindex [info level 0] 0]"
+    EnterProc $iTopLevel
 
     set buildSimDir [file join $iBuildDir simulation]
     set msCfg       [CfgGet $iCfgDict {testbench modelsim} {}]
@@ -1106,14 +1664,14 @@ proc ::LiberoUtils::GenerateModelsimOptions {iCfgDict iResourceDir iBuildDir iTo
 
     set customDo [string trim [CfgGet $msCfg {custom_do} ""]]
     if {$customDo ne ""} {
-        lappend modArgs -use_automatic_do_file 0 -user_do_file [file join $buildSimDir $customDo]
+        lappend modArgs -use_automatic_do_file 0 -user_do_file [file join $buildSimDir [file tail $customDo]]
     } else {
         lappend modArgs -use_automatic_do_file 1
     }
 
     set includeDo [string trim [CfgGet $msCfg {include_do} ""]]
     if {$includeDo ne ""} {
-        lappend modArgs -include_do_file TRUE -included_do_file [file join $buildSimDir $includeDo]
+        lappend modArgs -include_do_file TRUE -included_do_file [file join $buildSimDir [file tail $includeDo]]
     } else {
         lappend modArgs -include_do_file FALSE
     }
@@ -1147,7 +1705,7 @@ proc ::LiberoUtils::GenerateModelsimOptions {iCfgDict iResourceDir iBuildDir iTo
 
 proc ::LiberoUtils::ConfigTool {iCfgDict iTOOLName} {
     global DebugThisScript
-    DEBUG_MSG $DebugThisScript "Entering [lindex [info level 0] 0] ($iTOOLName)"
+    EnterProc $iTOOLName
 
     switch -exact -- $iTOOLName {
         "PLACEROUTE" {
@@ -1225,37 +1783,48 @@ proc ::LiberoUtils::ConfigTool {iCfgDict iTOOLName} {
     }
 
     set toolCfg [CfgGet $iCfgDict [list tools $sectionKey] {}]
+    set appliedCount 0
     dict for {cfgKey liberoParam} $paramMap {
         set val [string trim [CfgGet $toolCfg [list $cfgKey] ""]]
         if {$val ne ""} {
-            DEBUG_MSG $DebugThisScript "configure_tool -name $iTOOLName -params ${liberoParam}:${val}"
+            INFO_MSG "Configuring $iTOOLName -> ${liberoParam}:${val}"
             configure_tool -name $iTOOLName -params "${liberoParam}:${val}"
+            incr appliedCount
         }
+    }
+    if {$appliedCount == 0} {
+        DEBUG_MSG $DebugThisScript "Using default Libero tool parameters for $iTOOLName"
     }
 }
 
 proc ::LiberoUtils::RunTool {iCfgDict iTOOLName} {
     global DebugThisScript
-    DEBUG_MSG $DebugThisScript "Entering [lindex [info level 0] 0] ($iTOOLName)"
+    EnterProc $iTOOLName
 
     set flowCmds [CfgGet $iCfgDict {flow commands} {}]
     if {$iTOOLName in $flowCmds} {
+        INFO_MSG "Starting Libero tool: $iTOOLName ..."
+        set t0 [SafeMillis]
         run_tool -name $iTOOLName
+        set elapsed [format "%.2f" [expr {([SafeMillis] - $t0) / 1000.0}]]
+        INFO_MSG "Finished Libero tool: $iTOOLName (elapsed: ${elapsed}s)"
+    } else {
+        DEBUG_MSG $DebugThisScript "Skipping $iTOOLName (not listed in flow.commands)"
     }
 }
 
 proc ::LiberoUtils::SourceScript {iCfgDict iHookKey iResourceFolder} {
-    global DebugThisScript
-    DEBUG_MSG $DebugThisScript "Entering [lindex [info level 0] 0] ($iHookKey)"
+    EnterProc $iHookKey
 
     set scriptName [string trim [CfgGet $iCfgDict [list flow hooks $iHookKey] ""]]
     if {$scriptName ne ""} {
         set scriptFile [file join $iResourceFolder userscripts $scriptName]
         if {[file exists $scriptFile]} {
-            puts "Info: Sourcing $scriptName script ($iHookKey)"
+            INFO_MSG "Sourcing user hook ($iHookKey): $scriptFile"
             source $scriptFile
+            INFO_MSG "Completed user hook ($iHookKey): $scriptName"
         } else {
-            puts "Warning: User script '$scriptFile' specified for flow.hooks.$iHookKey does not exist"
+            WARN_MSG "User script '$scriptFile' specified for flow.hooks.$iHookKey does not exist"
         }
     }
 }
@@ -1266,7 +1835,7 @@ proc ::LiberoUtils::SourceScript {iCfgDict iHookKey iResourceFolder} {
 
 proc ::LiberoUtils::ImportMss {iCfgDict iResourceDir iMssCfgExe} {
     global DebugThisScript
-    DEBUG_MSG $DebugThisScript "Entering [lindex [info level 0] 0]"
+    EnterProc
 
     set mssName [string trim [CfgGet $iCfgDict {soc mss_cfg} ""]]
     if {$mssName eq ""} {
@@ -1279,41 +1848,51 @@ proc ::LiberoUtils::ImportMss {iCfgDict iResourceDir iMssCfgExe} {
         error "soc.mss_cfg is set to '$mssName', but MSS folder ($mssResDir) is empty."
     }
 
-    set normExe [file join $iMssCfgExe]
+    set normExe [file normalize $iMssCfgExe]
     set cfgFile [file join $mssResDir "${mssName}.cfg"]
     set cxzFile [file join $mssResDir "${mssName}.cxz"]
 
+    if {![file exists $cfgFile]} {
+        error "MSS configuration file not found: $cfgFile (configured in soc.mss_cfg)"
+    }
+
+    INFO_MSG "Generating MSS component from $cfgFile"
     DEBUG_MSG $DebugThisScript "exec $normExe -GENERATE -CONFIGURATION_FILE:$cfgFile -OUTPUT_DIR:$mssResDir"
     exec $normExe -GENERATE -CONFIGURATION_FILE:$cfgFile -OUTPUT_DIR:$mssResDir
 
-    DEBUG_MSG $DebugThisScript "import_mss_component -file $cxzFile"
+    INFO_MSG "Importing generated MSS component: $cxzFile"
     import_mss_component -file $cxzFile
 }
 
 proc ::LiberoUtils::WaitForGitFile {iFile iIterations} {
+    EnterProc "$iFile (iter=$iIterations)"
+
     set ntries [expr {$iIterations - 1}]
     if {$ntries <= 1} {
-        puts "Warning: Git operation file check timeout ($iFile)"
+        WARN_MSG "Git operation file check timeout ($iFile)"
     } elseif {[file exists $iFile]} {
-        puts "Info: Git operation completed (remaining retries=$ntries)"
+        INFO_MSG "Git subtree file verified ($iFile)"
     } else {
         after 3000 [list ::LiberoUtils::WaitForGitFile $iFile $ntries]
     }
 }
 
 proc ::LiberoUtils::GetChangelogLastVersion {iChangeLog} {
+    EnterProc $iChangeLog
+
     set fd [open $iChangeLog r]
     set filecontent [read $fd 1048576]
     close $fd
 
     set matchList [regexp -all -inline -- {\#\#\ ([0-9]{4}\.[0-9]{2})} $filecontent]
-    puts "Info: changelog list = $matchList"
+    set dbg [expr {[info exists ::DebugThisScript] ? $::DebugThisScript : 0}]
+    DEBUG_MSG $dbg "HSS changelog versions = $matchList"
     return [lindex $matchList 1]
 }
 
 proc ::LiberoUtils::PullHssSubtree {iCfgDict iMainScriptFolder iResourceDir} {
     global DebugThisScript
-    DEBUG_MSG $DebugThisScript "Entering [lindex [info level 0] 0]"
+    EnterProc
 
     set hssTag [string trim [CfgGet $iCfgDict {soc hss_tag} ""]]
     if {$hssTag eq ""} {
@@ -1331,17 +1910,17 @@ proc ::LiberoUtils::PullHssSubtree {iCfgDict iMainScriptFolder iResourceDir} {
     cd $repoRoot
     try {
         if {![file exists $readmePath]} {
-            DEBUG_MSG $DebugThisScript "Adding HSS subtree ($hssTag)"
+            INFO_MSG "Adding HSS git subtree ($hssTag) into $gitHssRelPath"
             if {[catch {exec -ignorestderr -- git subtree add --prefix=$gitHssRelPath $hssRemote tags/$hssTag --squash} results options]} {
-                DEBUG_MSG $DebugThisScript "Git error details: [dict get $options -errorcode]"
-                error "git subtree add failed; verify working tree status is clean."
+                DEBUG_MSG $DebugThisScript "Git error details: [dict get $options -errorcode] | $results"
+                error "git subtree add failed ($results); verify working tree status is clean."
             }
         } else {
             set hssVersion [GetChangelogLastVersion $changelogPath]
             if {"v$hssVersion" eq $hssTag} {
-                DEBUG_MSG $DebugThisScript "Info: HSS subtree version v$hssVersion already present"
+                INFO_MSG "HSS subtree version v$hssVersion already present"
             } else {
-                DEBUG_MSG $DebugThisScript "Replacing old HSS v$hssVersion with $hssTag"
+                INFO_MSG "Replacing existing HSS v$hssVersion with $hssTag"
                 file delete -force $hssAbsPath
                 if {[catch {exec -ignorestderr -- git rm -r $gitHssRelPath} results options]} {
                     error "git rm $gitHssRelPath failed: $results"
@@ -1350,9 +1929,9 @@ proc ::LiberoUtils::PullHssSubtree {iCfgDict iMainScriptFolder iResourceDir} {
                     error "git commit for HSS removal failed: $results"
                 }
                 if {[catch {exec -ignorestderr -- git subtree add --prefix=$gitHssRelPath $hssRemote tags/$hssTag --squash} results options]} {
-                    error "git subtree re-add failed; verify working tree status is clean."
+                    error "git subtree re-add failed ($results); verify working tree status is clean."
                 }
-                DEBUG_MSG $DebugThisScript "HSS subtree updated to $hssTag"
+                INFO_MSG "HSS subtree updated to $hssTag"
             }
         }
 
