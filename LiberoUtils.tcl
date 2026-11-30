@@ -10,6 +10,7 @@ namespace eval ::LiberoUtils {
         DeletePartialProject \
         DefaultConfig \
         CfgGet \
+        GetConstraintMode \
         LoadConfiguration \
         ApplyEnvironmentVars \
         InitLogging \
@@ -40,20 +41,14 @@ namespace eval ::LiberoUtils {
         LoadRefKitConstraints \
         DeriveConstraints \
         SourceScript \
-        FindTbName \
-        FindTbComponents \
-        GenerateTclTestbench \
-        GenerateSimTestbench \
-        GenerateStimuliTestbench \
-        GenerateModelsimOptions \
         ConfigTool \
         RunTool \
         ImportMss \
         PullHssSubtree \
         CheckVault
 
-    variable version 2.3
-    variable MyDescription "LiberoUtils (Dict Architecture + OS Env Management + Tracing)"
+    variable version 2.5
+    variable MyDescription "LiberoUtils (Dict Architecture + Constraint Linking + OS Env + Tracing)"
     variable home [file dirname [file normalize [info script]]]
 
     # Shared component tracking & sourced-file stack for error tracing
@@ -62,6 +57,9 @@ namespace eval ::LiberoUtils {
     array set sharedOwner {}
     variable sourcedFileStack {}
     variable failedSourcedChain {}
+
+    # Optional CLI override for constraints.mode ("import" | "link" | "")
+    variable cliConstraintModeOverride ""
 
     # Tracks env vars set by this script across repeated runs in the same Libero GUI session
     variable scriptManagedEnvVars
@@ -87,8 +85,6 @@ namespace eval ::LiberoUtils {
         {device}
         {constraints}
         {soc}
-        {testbench}
-        {testbench modelsim}
         {tools}
         {tools synthesize}
         {tools placeroute}
@@ -259,8 +255,12 @@ proc ::LiberoUtils::InitLogging {iCfgDict} {
     variable stageStartMs
     variable earlyMessages
     variable logInitialized
+    variable cliConstraintModeOverride
 
     EnterProc
+
+    # Reset per-run CLI constraints_mode override at the start of each script run
+    set cliConstraintModeOverride ""
 
     set nowMs [SafeMillis]
     if {$runStartMs == 0} {
@@ -274,6 +274,8 @@ proc ::LiberoUtils::InitLogging {iCfgDict} {
     set traceVal [string trim [CfgGet $iCfgDict {logging trace_procs} 1]]
     set traceProcs [expr {$traceVal eq "0" ? 0 : 1}]
 
+    set cMode [GetConstraintMode $iCfgDict]
+
     if {[info exists mylog] && $mylog ne "" && $mylog ne "stdout"} {
         if {[file exists $mylog]} {
             file delete -force $mylog
@@ -283,10 +285,11 @@ proc ::LiberoUtils::InitLogging {iCfgDict} {
         set headerLines [list \
             "# ==============================================================================" \
             "# Libero SoC Automation Build Log" \
-            "# Project   : $prjName" \
-            "# Started   : $ts" \
-            "# WorkDir   : [pwd]" \
-            "# LogFile   : $mylog" \
+            "# Project          : $prjName" \
+            "# Constraints Mode : $cMode" \
+            "# Started          : $ts" \
+            "# WorkDir          : [pwd]" \
+            "# LogFile          : $mylog" \
             "# ==============================================================================" \
         ]
         if {[llength $earlyMessages] > 0} {
@@ -297,7 +300,7 @@ proc ::LiberoUtils::InitLogging {iCfgDict} {
 
     set earlyMessages {}
     set logInitialized 1
-    INFO_MSG "Logging initialized (debug=$DebugThisScript, trace_procs=$traceProcs, target=$mylog)"
+    INFO_MSG "Logging initialized (debug=$DebugThisScript, trace_procs=$traceProcs, constraints.mode=$cMode, target=$mylog)"
 }
 
 proc ::LiberoUtils::LogStage {stageName} {
@@ -456,7 +459,7 @@ proc ::LiberoUtils::LogErrorTrace {errMsg errOpts} {
 }
 
 # ==============================================================================
-# CONFIGURATION SCHEMA & DICT HELPERS
+# CONFIGURATION SCHEMA, CONSTRAINT MODE & DICT HELPERS
 # ==============================================================================
 
 proc ::LiberoUtils::DefaultConfig {} {
@@ -494,31 +497,17 @@ proc ::LiberoUtils::DefaultConfig {} {
             sys_ctrl_suspend_mode   0
         }
         constraints {
+            mode      "import"
             derive    1
             io        {}
             floorplan {}
+            fdc       {}
+            ndc       {}
             timing    {}
         }
         soc {
             mss_cfg ""
             hss_tag ""
-        }
-        testbench {
-            tcl_script     ""
-            sim_files      {}
-            stimuli_files  {}
-            stimuli_passed {}
-            modelsim {
-                module_name     ""
-                custom_do       ""
-                include_do      ""
-                log_all_signals ""
-                time_unit       ""
-                time_unit_base  ""
-                precision       ""
-                precision_base  ""
-                runtime         ""
-            }
         }
         tools {
             synthesize {
@@ -602,6 +591,26 @@ proc ::LiberoUtils::CfgGet {cfgDict keyPath {default ""}} {
     return $default
 }
 
+proc ::LiberoUtils::ValidateConstraintMode {rawVal contextLabel} {
+    set clean [string tolower [string trim $rawVal]]
+    if {$clean eq ""} {
+        return "import"
+    }
+    if {$clean ni {"import" "link"}} {
+        error "Invalid $contextLabel value '$rawVal'. Allowed values are \"import\" or \"link\"."
+    }
+    return $clean
+}
+
+proc ::LiberoUtils::GetConstraintMode {iCfgDict} {
+    variable cliConstraintModeOverride
+
+    if {$cliConstraintModeOverride ne ""} {
+        return $cliConstraintModeOverride
+    }
+    return [ValidateConstraintMode [CfgGet $iCfgDict {constraints mode} "import"] "constraints.mode"]
+}
+
 proc ::LiberoUtils::MergeWithSchema {schemaDict userDict {prefixPath {}}} {
     variable nestedDictPaths
 
@@ -619,6 +628,20 @@ proc ::LiberoUtils::MergeWithSchema {schemaDict userDict {prefixPath {}}} {
             error "Inline '#' comment detected in BuildCfg section '$loc' near '$k'. Place '#' comments on their own line."
         }
         set curPath [concat $prefixPath [list $k]]
+
+        # Gracefully deprecate legacy 'testbench' section without breaking existing BuildCfg files
+        if {$curPath eq {testbench}} {
+            WARN_MSG "BuildCfg section 'testbench' is deprecated and ignored (manage testbenches as alternative *_recursive.tcl top levels)."
+            continue
+        }
+        # Support 'constraints.source_mode' as a friendly alias for 'constraints.mode'
+        if {$curPath eq {constraints source_mode}} {
+            if {[string trim $v] ne ""} {
+                dict set merged mode $v
+            }
+            continue
+        }
+
         if {![dict exists $schemaDict $k]} {
             WARN_MSG "Unknown configuration key '[join $curPath .]' in BuildCfg (kept as-is)"
             dict set merged $k $v
@@ -639,6 +662,13 @@ proc ::LiberoUtils::LoadConfiguration {cfg_file {src_dir "../src"}} {
 
     set logInitialized 0
     set cfg_path [file normalize [file join $src_dir $cfg_file]]
+    if {![file exists $cfg_path]} {
+        if {[file extension $cfg_path] eq "" && [file exists "${cfg_path}.tcl"]} {
+            set cfg_path "${cfg_path}.tcl"
+        } elseif {[file extension $cfg_path] eq ".tcl" && [file exists [file rootname $cfg_path]]} {
+            set cfg_path [file rootname $cfg_path]
+        }
+    }
     EnterProc $cfg_path
 
     if {![file exists $cfg_path]} {
@@ -649,7 +679,6 @@ proc ::LiberoUtils::LoadConfiguration {cfg_file {src_dir "../src"}} {
     set rawText [read $fd 1048576]
     close $fd
 
-    # Strip full-line comments starting with '#' at any indentation level
     set cleanLines {}
     foreach line [split $rawText "\n"] {
         set trimmed [string trim $line]
@@ -664,12 +693,10 @@ proc ::LiberoUtils::LoadConfiguration {cfg_file {src_dir "../src"}} {
         error "Syntax error in $cfg_path: unbalanced braces '{...}' or quotes '\"...\"'."
     }
 
-    # Catch unescaped Windows backslashes inside double quotes (e.g. "C:\MYPATH" -> Tcl eats \M or turns \t into TAB)
     if {[regexp {\x22[A-Za-z]:\\[^\x22\\]} $cleanBody badWinStr]} {
         error "Unescaped Windows backslash inside double quotes in $cfg_path near '$badWinStr...'. Tcl interprets '\\t', '\\n', etc. inside quotes; use forward slashes (\"C:/MYPATH\") or braces ({C:\\MYPATH})."
     }
 
-    # Support either direct top-level dict keys OR 'set BuildCfg { ... }'
     if {![catch {llength $cleanBody} topLen] && $topLen == 3 && [lindex $cleanBody 0] eq "set"} {
         set userDict [lindex $cleanBody 2]
     } else {
@@ -678,7 +705,6 @@ proc ::LiberoUtils::LoadConfiguration {cfg_file {src_dir "../src"}} {
 
     set cfg [MergeWithSchema [DefaultConfig] $userDict]
 
-    # Configure global logging target early so validation errors also know where to log
     set dbgVal [string trim [CfgGet $cfg {logging debug} 0]]
     set DebugThisScript [expr {$dbgVal eq "1" ? 1 : 0}]
 
@@ -689,11 +715,13 @@ proc ::LiberoUtils::LoadConfiguration {cfg_file {src_dir "../src"}} {
         set mylog [file normalize $logVal]
     }
 
-    # Validate mandatory project.name
+    # Validate mandatory project.name & constraints.mode
     set prjName [string trim [CfgGet $cfg {project name} ""]]
     if {$prjName eq ""} {
         error "BuildCfg error: 'project.name' must not be empty (in $cfg_path)."
     }
+
+    dict set cfg constraints mode [ValidateConstraintMode [CfgGet $cfg {constraints mode} "import"] "constraints.mode"]
 
     # Validate timing constraint entries
     foreach entry [CfgGet $cfg {constraints timing} {}] {
@@ -717,7 +745,7 @@ proc ::LiberoUtils::LoadConfiguration {cfg_file {src_dir "../src"}} {
 }
 
 # ==============================================================================
-# OS ENVIRONMENT VARIABLE MANAGEMENT & VALIDATION
+# OS ENVIRONMENT VARIABLE MANAGEMENT & PATH RESOLUTION
 # ==============================================================================
 
 proc ::LiberoUtils::ExpandEnvTokens {rawStr selfVarName} {
@@ -727,11 +755,11 @@ proc ::LiberoUtils::ExpandEnvTokens {rawStr selfVarName} {
         if {[regexp {\$\{([A-Za-z_][A-Za-z0-9_]*)\}} $out match refName] ||
             [regexp {%([A-Za-z_][A-Za-z0-9_]*)%} $out match refName] ||
             [regexp {\$([A-Za-z_][A-Za-z0-9_]*)} $out match refName]} {
-            if {[string equal -nocase $refName $selfVarName]} {
+            if {$selfVarName ne "" && [string equal -nocase $refName $selfVarName]} {
                 error "Self/circular environment variable reference '$match' detected while resolving env($selfVarName) = '$rawStr'."
             }
             if {![info exists ::env($refName)] || [string trim $::env($refName)] eq ""} {
-                error "Environment reference '$match' inside env($selfVarName) value '$rawStr' refers to unset or empty env($refName)."
+                error "Environment reference '$match' inside '$rawStr' refers to unset or empty env($refName)."
             }
             set refVal [string trim [string trim $::env($refName)] "\x22"]
             set out [string map [list $match $refVal] $out]
@@ -740,23 +768,49 @@ proc ::LiberoUtils::ExpandEnvTokens {rawStr selfVarName} {
         }
     }
     if {$guard > 12} {
-        error "Circular or overly deep (>12) environment variable expansion in '$rawStr' for env($selfVarName)."
+        error "Circular or overly deep (>12) environment variable expansion in '$rawStr'."
     }
     return $out
 }
 
+proc ::LiberoUtils::ResolveSourceFilePath {rawFileSpec defaultBaseDir configKeyLabel} {
+    set trimmed [string trim [string trim $rawFileSpec] "\x22"]
+    if {$trimmed eq ""} {
+        error "Empty file path encountered in $configKeyLabel."
+    }
+
+    set expanded [ExpandEnvTokens $trimmed ""]
+    set slashClean [string map {"\\" "/"} $expanded]
+
+    if {[string index $slashClean 0] eq "~"} {
+        if {[catch {file normalize $slashClean} absPath]} {
+            error "Cannot expand '~' in path '$rawFileSpec' ($configKeyLabel): $absPath"
+        }
+    } elseif {[file pathtype $slashClean] eq "relative"} {
+        set absPath [file normalize [file join $defaultBaseDir $slashClean]]
+    } else {
+        set absPath [file normalize $slashClean]
+    }
+
+    set absPath [string map {"\\" "/"} $absPath]
+    if {![file exists $absPath]} {
+        error "Constraint file not found: '$absPath' (configured as '$rawFileSpec' in $configKeyLabel)"
+    }
+    if {![file isfile $absPath]} {
+        error "Configured constraint path is not a regular file: '$absPath' ($configKeyLabel)"
+    }
+    return $absPath
+}
+
 proc ::LiberoUtils::NormalizeAndValidatePath {rawPath anchorDir varName isWindows} {
-    # Catch control characters produced by Tcl backslash escapes like \t, \n, \r, \b, \f
     if {[regexp {[\x00-\x1F\x7F]} $rawPath]} {
         error "Value for env($varName) contains control characters (caused by unescaped backslashes like \\t or \\n). Use forward slashes (\"C:/MYPATH\") or braces ({C:\\MYPATH})."
     }
 
-    # Catch drive-relative paths on Windows like "C:MYPATH" (caused by stripped backslashes in "C:\MYPATH")
     if {$isWindows && [regexp {^[A-Za-z]:[^/\\]} $rawPath]} {
         error "Invalid Windows drive-relative path '$rawPath' for env($varName) (missing '/' after drive colon). Use \"C:/MYPATH\"."
     }
 
-    # Catch illegal filename/path characters
     if {[regexp {[<>|?*\x22]} $rawPath]} {
         error "Path '$rawPath' for env($varName) contains illegal characters (< > | ? * \")."
     }
@@ -767,7 +821,6 @@ proc ::LiberoUtils::NormalizeAndValidatePath {rawPath anchorDir varName isWindow
         }
     }
 
-    # Resolve ~, relative paths against anchorDir, or absolute paths, using forward slashes
     set slashClean [string map {"\\" "/"} $rawPath]
     if {[string index $slashClean 0] eq "~"} {
         if {[catch {file normalize $slashClean} norm]} {
@@ -780,12 +833,10 @@ proc ::LiberoUtils::NormalizeAndValidatePath {rawPath anchorDir varName isWindow
     }
     set norm [string map {"\\" "/"} $norm]
 
-    # Strip trailing '/' unless root ("/" or "C:/")
     if {[string length $norm] > 1 && ![regexp {^[A-Za-z]:/$} $norm]} {
         set norm [string trimright $norm "/"]
     }
 
-    # Verify Windows drive/volume root exists first for clearer diagnostics
     if {$isWindows && [regexp {^([A-Za-z]:)/} $norm -> driveRoot]} {
         if {![file isdirectory "${driveRoot}/"]} {
             error "Drive '${driveRoot}/' in env($varName) path '$norm' does not exist or is not mounted."
@@ -819,7 +870,6 @@ proc ::LiberoUtils::ReadWindowsUserEnv {varName outValVar} {
 }
 
 proc ::LiberoUtils::PersistWindowsUserEnv {varName finalVal} {
-    # Skip slow writes/broadcasts if Windows HKCU\Environment already holds the exact value
     set existingOsVal ""
     if {[ReadWindowsUserEnv $varName existingOsVal] && $existingOsVal eq $finalVal} {
         DEBUG_MSG $::DebugThisScript "Windows User Environment (HKCU\\Environment) already has $varName = '$finalVal'"
@@ -833,7 +883,6 @@ proc ::LiberoUtils::PersistWindowsUserEnv {varName finalVal} {
     set wroteOk 0
     set lastErr ""
 
-    # Write directly via Tcl registry package or reg.exe first (no truncation or leading '-'/'/' flag issues)
     if {![catch {package require registry}]} {
         if {![catch {registry set {HKEY_CURRENT_USER\Environment} $varName $finalVal sz} regErr]} {
             set wroteOk 1
@@ -848,7 +897,6 @@ proc ::LiberoUtils::PersistWindowsUserEnv {varName finalVal} {
         }
     }
 
-    # Broadcast WM_SETTINGCHANGE via setx when safe so Windows Explorer / new shells pick it up immediately
     if {[string length $finalVal] < 1000 && [string index $finalVal 0] ni {"-" "/"}} {
         if {![catch {exec setx $varName $finalVal} setxErr]} {
             set wroteOk 1
@@ -857,7 +905,6 @@ proc ::LiberoUtils::PersistWindowsUserEnv {varName finalVal} {
         }
     }
 
-    # Verify readback from HKCU\Environment
     set verifyOsVal ""
     if {$wroteOk && [ReadWindowsUserEnv $varName verifyOsVal] && $verifyOsVal eq $finalVal} {
         INFO_MSG "Persisted env($varName) = '$finalVal' into Windows OS User Environment (HKCU\\Environment)"
@@ -902,7 +949,6 @@ proc ::LiberoUtils::ApplyEnvironmentVars {iCfgDict iAnchorDir} {
             error "Malformed dictionary entry in environment.vars: '$entry'"
         }
 
-        # Warn on misspelled per-entry keys so typos like 'overwirte' or 'val' are never silently ignored
         dict for {ek ev} $entry {
             if {$ek ni $allowedEntryKeys} {
                 error "Unknown key '$ek' in environment.vars entry '$entry'. Valid keys: $allowedEntryKeys"
@@ -926,14 +972,12 @@ proc ::LiberoUtils::ApplyEnvironmentVars {iCfgDict iAnchorDir} {
         }
         dict set seenVars $normKey 1
 
-        # Prefer 'value', fall back to 'default' if provided
         if {[dict exists $entry value]} {
             set rawCfgVal [CfgGet $entry {value} ""]
         } else {
             set rawCfgVal [CfgGet $entry {default} ""]
         }
 
-        # Check raw string for control chars BEFORE string trim strips leading/trailing \t or \n!
         if {[regexp {[\x00-\x1F\x7F]} $rawCfgVal]} {
             error "Value for env($varName) contains control characters (likely unescaped backslashes like \\t or \\n inside quotes). Use forward slashes (\"C:/MYPATH\")."
         }
@@ -954,7 +998,6 @@ proc ::LiberoUtils::ApplyEnvironmentVars {iCfgDict iAnchorDir} {
             error "Invalid expected_type '$expectedType' for env($varName) (must be 'dir', 'file', or 'any')."
         }
 
-        # Detect any existing variable in ::env (including case-insensitive matches on Windows)
         set existingKeys {}
         set rawExisting ""
         if {[info exists ::env($varName)]} {
@@ -974,7 +1017,6 @@ proc ::LiberoUtils::ApplyEnvironmentVars {iCfgDict iAnchorDir} {
         set cleanExisting [string trim [string trim $rawExisting] "\x22"]
         set wasSetByScript [dict exists $scriptManagedEnvVars $normKey]
 
-        # Resolve whether BuildCfg value or pre-existing external OS value applies
         if {[llength $existingKeys] > 0 && $cleanExisting ne "" && $overwrite == 0 && !$wasSetByScript} {
             set expanded [ExpandEnvTokens $cleanExisting $varName]
             set sourceTag "pre-existing OS environment (overwrite=0)"
@@ -1011,7 +1053,6 @@ proc ::LiberoUtils::ApplyEnvironmentVars {iCfgDict iAnchorDir} {
                 }
             }
 
-            # EDA / Tcl portability hazard checks
             if {[regexp {[^\x20-\x7E]} $finalVal]} {
                 WARN_MSG "env($varName) path '$finalVal' contains non-ASCII characters which may cause Libero/Synplify failures."
             }
@@ -1019,7 +1060,7 @@ proc ::LiberoUtils::ApplyEnvironmentVars {iCfgDict iAnchorDir} {
                 WARN_MSG "env($varName) path '$finalVal' contains Tcl/SDC special characters (\[\]\{\}\$;) which may break tool scripts."
             }
             if {[string first " " $finalVal] != -1} {
-                WARN_MSG "env($varName) path '$finalVal' contains spaces; ensure linked paths in Tcl/ModelSim scripts are quoted or braced."
+                WARN_MSG "env($varName) path '$finalVal' contains spaces; ensure linked paths in Tcl scripts are quoted or braced."
             }
             if {$isWindows && [string length $finalVal] >= 90} {
                 WARN_MSG "env($varName) path '$finalVal' is [string length $finalVal] chars (>= 90); deep paths on Windows may hit Libero path limits."
@@ -1028,7 +1069,6 @@ proc ::LiberoUtils::ApplyEnvironmentVars {iCfgDict iAnchorDir} {
             set finalVal $expanded
         }
 
-        # Log clearly if replacing a different pre-existing OS value
         if {$cleanExisting ne "" && !$wasSetByScript} {
             set cmpExisting [expr {$isPath ? [string map {"\\" "/"} [string trimright $cleanExisting "/\\"]] : $cleanExisting}]
             set isSame [expr {$isWindows ? [string equal -nocase $cmpExisting $finalVal] : ($cmpExisting eq $finalVal)}]
@@ -1037,14 +1077,12 @@ proc ::LiberoUtils::ApplyEnvironmentVars {iCfgDict iAnchorDir} {
             }
         }
 
-        # Clean up any case-mismatched duplicate keys on Windows before setting exact varName
         foreach oldKey $existingKeys {
             if {$oldKey ne $varName} {
                 catch {unset ::env($oldKey)}
             }
         }
 
-        # Set process environment variable and verify immediate readback
         if {[catch {set ::env($varName) $finalVal} setErr]} {
             error "Failed setting process ::env($varName) to '$finalVal': $setErr"
         }
@@ -1058,7 +1096,6 @@ proc ::LiberoUtils::ApplyEnvironmentVars {iCfgDict iAnchorDir} {
 
         INFO_MSG "Set active OS process env($varName) = '$finalVal' (source: $sourceTag)"
 
-        # Persist to Windows User Environment (HKCU\Environment) if enabled
         if {$entryPersist} {
             if {$isWindows} {
                 PersistWindowsUserEnv $varName $finalVal
@@ -1070,13 +1107,14 @@ proc ::LiberoUtils::ApplyEnvironmentVars {iCfgDict iAnchorDir} {
 }
 
 # ==============================================================================
-# WORKSPACE & DEBUG DUMP UTILITIES
+# WORKSPACE, RECURSIVE GLOB & DEBUG DUMP UTILITIES
 # ==============================================================================
 
 proc ::LiberoUtils::EnsureFolderStructure {iResourceDir} {
     EnterProc $iResourceDir
 
-    # Note: src/softconsole/hss is intentionally omitted so 'git subtree add' in PullHssSubtree succeeds
+    # Note: src/softconsole/hss is intentionally omitted so 'git subtree add' in PullHssSubtree succeeds.
+    # Legacy simulation/stimulus folders are omitted (testbenches are managed as *_recursive.tcl top levels).
     set subDirs {
         ""
         components
@@ -1089,8 +1127,6 @@ proc ::LiberoUtils::EnsureFolderStructure {iResourceDir} {
         clients/envm
         softconsole
         userscripts
-        simulation
-        stimulus
         MSS
     }
 
@@ -1109,6 +1145,31 @@ proc ::LiberoUtils::EnsureFolderStructure {iResourceDir} {
     } else {
         INFO_MSG "Created $createdCount missing workspace folder(s) under $iResourceDir"
     }
+}
+
+proc ::LiberoUtils::RGlob {dirlist globlist} {
+    set result {}
+    set recurse {}
+    foreach dir $dirlist {
+        if {![file isdirectory $dir]} {
+            continue
+        }
+        foreach pattern $globlist {
+            lappend result {*}[glob -nocomplain -directory $dir -- $pattern]
+        }
+        foreach entry [glob -nocomplain -directory $dir -- *] {
+            if {[file isdirectory $entry]} {
+                set tail [file tail $entry]
+                if {$tail ne "." && $tail ne ".."} {
+                    lappend recurse $entry
+                }
+            }
+        }
+    }
+    if {[llength $recurse] > 0} {
+        lappend result {*}[RGlob $recurse $globlist]
+    }
+    return $result
 }
 
 proc ::LiberoUtils::DeletePartialProject {iPrjName} {
@@ -1324,18 +1385,22 @@ proc ::LiberoUtils::DownloadCores {iCore2Download} {
 
 proc ::LiberoUtils::PrintHelp {} {
     EnterProc
-    INFO_MSG "Valid CLI Params (case-insensitive): family, die, package, speed, voltage, range"
-    INFO_MSG "Usage   -> Param1:Value1 Param2:Value2 Variable1"
-    INFO_MSG "Example -> family:PolarFire die:MPF300T package:FCVG484"
+    INFO_MSG "Valid CLI Params (case-insensitive): family, die, package, speed, voltage, range, top, constraints_mode"
+    INFO_MSG "Valid CLI Flags  : SKIP_PRJ, SKIP_BUILD, SKIP_PROG, ICICLE_KIT, KIT300T, SPLASHKIT"
+    INFO_MSG "Example (Synth)  -> family:PolarFire die:MPF300T package:FCVG484 constraints_mode:link"
+    INFO_MSG "Example (TB Top) -> top:CAM_TOP_TB SKIP_BUILD SKIP_PROG"
 }
 
 proc ::LiberoUtils::ParseArguments {} {
     global DebugThisScript
+    variable cliConstraintModeOverride
     EnterProc "argc=$::argc"
 
     INFO_MSG "Parsing script arguments"
     set paramsDict [dict create]
     set variablesList {}
+    set cliConstraintModeOverride ""
+    set hasDeviceOverride 0
 
     if {$::argc > 0} {
         DEBUG_MSG $DebugThisScript "argc=$::argc argv=$::argv"
@@ -1343,13 +1408,23 @@ proc ::LiberoUtils::ParseArguments {} {
             if {[string match "*:*" $arg]} {
                 lassign [split $arg ":"] parName parVal
                 switch -nocase -- $parName {
-                    "family"      { dict set paramsDict family $parVal;      INFO_MSG "CLI override FAMILY_ID = $parVal" }
-                    "die"         { dict set paramsDict die $parVal;         INFO_MSG "CLI override DIE_ID = $parVal" }
-                    "package"     { dict set paramsDict package $parVal;     INFO_MSG "CLI override PACKAGE_ID = $parVal" }
-                    "speed"       { dict set paramsDict speed $parVal;       INFO_MSG "CLI override SPEED_ID = $parVal" }
+                    "family"      { dict set paramsDict family $parVal;      set hasDeviceOverride 1; INFO_MSG "CLI override FAMILY_ID = $parVal" }
+                    "die"         { dict set paramsDict die $parVal;         set hasDeviceOverride 1; INFO_MSG "CLI override DIE_ID = $parVal" }
+                    "package"     { dict set paramsDict package $parVal;     set hasDeviceOverride 1; INFO_MSG "CLI override PACKAGE_ID = $parVal" }
+                    "speed"       { dict set paramsDict speed $parVal;       set hasDeviceOverride 1; INFO_MSG "CLI override SPEED_ID = $parVal" }
                     "voltage"     -
-                    "die_voltage" { dict set paramsDict die_voltage $parVal; INFO_MSG "CLI override DIE_VOLTAGE_ID = $parVal" }
-                    "range"       { dict set paramsDict range $parVal;       INFO_MSG "CLI override PART_RANGE_ID = $parVal" }
+                    "die_voltage" { dict set paramsDict die_voltage $parVal; set hasDeviceOverride 1; INFO_MSG "CLI override DIE_VOLTAGE_ID = $parVal" }
+                    "range"       { dict set paramsDict range $parVal;       set hasDeviceOverride 1; INFO_MSG "CLI override PART_RANGE_ID = $parVal" }
+                    "top"         -
+                    "top_level"   {
+                        dict set paramsDict top [string trim $parVal]
+                        INFO_MSG "CLI override TOP_LEVEL = $parVal"
+                    }
+                    "constraints_mode" -
+                    "constraint_mode"  {
+                        set cliConstraintModeOverride [ValidateConstraintMode $parVal "CLI constraints_mode"]
+                        INFO_MSG "CLI override CONSTRAINTS_MODE = $cliConstraintModeOverride"
+                    }
                     default {
                         PrintHelp
                         error "Configuration parameter '$parName' (from argument '$arg') not recognized."
@@ -1362,13 +1437,13 @@ proc ::LiberoUtils::ParseArguments {} {
         }
 
         set hasKit [expr {"ICICLE_KIT" in $variablesList || "SPLASHKIT" in $variablesList || "KIT300T" in $variablesList}]
-        if {[dict size $paramsDict] > 0 && !$hasKit} {
+        if {$hasDeviceOverride && !$hasKit} {
             if {![dict exists $paramsDict family] || ![dict exists $paramsDict die] || ![dict exists $paramsDict package]} {
                 error "When specifying device parameters on CLI, at least family, die, AND package must be provided."
             }
         }
     } else {
-        WARN_MSG "No command line arguments passed; using BuildCfg / Default device settings."
+        WARN_MSG "No command line arguments passed; using BuildCfg / Default settings."
     }
 
     return [list $paramsDict $variablesList]
@@ -1499,7 +1574,7 @@ proc ::LiberoUtils::CreateNewProject {iParamsDict iPRJPATH iCfgDict} {
 }
 
 # ==============================================================================
-# HIERARCHY SOURCING & TOP-LEVEL SELECTION
+# HIERARCHY SOURCING & MULTI-TOP SELECTION (SYNTHESIS + TESTBENCH TOPS)
 # ==============================================================================
 
 proc ::LiberoUtils::SourceRecursiveTcl {iMainScriptFolder iSrcFilesFolder} {
@@ -1510,10 +1585,10 @@ proc ::LiberoUtils::SourceRecursiveTcl {iMainScriptFolder iSrcFilesFolder} {
     set topLevelList {}
     cd $iSrcFilesFolder
     try {
-        set tclList [glob -nocomplain *.tcl]
+        set tclList [lsort [glob -nocomplain *.tcl]]
         DEBUG_MSG $DebugThisScript "Tcl scripts in $iSrcFilesFolder: $tclList"
         if {[llength $tclList] == 0} {
-            error "No .tcl files available in $iSrcFilesFolder; please export the hierarchical *_recursive.tcl script there."
+            error "No .tcl files available in $iSrcFilesFolder; please export your hierarchical *_recursive.tcl script(s) there."
         }
 
         foreach s $tclList {
@@ -1529,7 +1604,7 @@ proc ::LiberoUtils::SourceRecursiveTcl {iMainScriptFolder iSrcFilesFolder} {
         if {[llength $topLevelList] == 0} {
             error "No *_recursive.tcl script found in $iSrcFilesFolder (files present: $tclList)"
         }
-        DEBUG_MSG $DebugThisScript "Discovered recursive top levels: $topLevelList"
+        INFO_MSG "Available top-level modules ([llength $topLevelList]): $topLevelList"
     } finally {
         set currentTop ""
         cd $iMainScriptFolder
@@ -1538,21 +1613,42 @@ proc ::LiberoUtils::SourceRecursiveTcl {iMainScriptFolder iSrcFilesFolder} {
     return $topLevelList
 }
 
-proc ::LiberoUtils::PickTopLevel {iCfgDict iTopList} {
-    EnterProc "$iTopList"
+proc ::LiberoUtils::PickTopLevel {iCfgDict iTopList {iParamsDict {}}} {
+    EnterProc "available=$iTopList"
 
-    set desiredTop [string trim [CfgGet $iCfgDict {project top_level} ""]]
-    if {$desiredTop eq ""} {
-        error "Multiple top levels found ($iTopList), and 'project.top_level' is empty in BuildCfg."
+    set cliTop [expr {[dict exists $iParamsDict top] ? [string trim [dict get $iParamsDict top]] : ""}]
+    set cfgTop [string trim [CfgGet $iCfgDict {project top_level} ""]]
+
+    # Single *_recursive.tcl case: use it directly unless an explicit CLI top:<Name> conflicts
+    if {[llength $iTopList] == 1} {
+        set onlyTop [lindex $iTopList 0]
+        if {$cliTop ne "" && $cliTop ne $onlyTop} {
+            error "CLI top '$cliTop' not found in available *_recursive.tcl top list: $iTopList"
+        }
+        return $onlyTop
     }
+
+    # Multiple *_recursive.tcl tops (e.g. synthesis top + alternative testbench tops)
+    if {$cliTop ne ""} {
+        set desiredTop $cliTop
+        set topSource "CLI argument 'top:$cliTop'"
+    } elseif {$cfgTop ne ""} {
+        set desiredTop $cfgTop
+        set topSource "BuildCfg 'project.top_level'"
+    } else {
+        error "Multiple top levels found ($iTopList), and neither CLI 'top:<Name>' nor BuildCfg 'project.top_level' was specified."
+    }
+
     if {$desiredTop ni $iTopList} {
-        error "Desired top level '$desiredTop' (from project.top_level) not found in available list: $iTopList"
+        error "Desired top level '$desiredTop' (from $topSource) not found in available *_recursive.tcl top list: $iTopList"
     }
+
+    INFO_MSG "Selected active top level '$desiredTop' (from $topSource; available tops: $iTopList)"
     return $desiredTop
 }
 
 # ==============================================================================
-# CONSTRAINTS MANAGEMENT
+# CONSTRAINTS MANAGEMENT (LINK OR IMPORT FOR SDC, IO_PDC, FP_PDC, FDC, NDC)
 # ==============================================================================
 
 proc ::LiberoUtils::CollectListConstraints {iCfgDict subKey label} {
@@ -1569,7 +1665,7 @@ proc ::LiberoUtils::CollectListConstraints {iCfgDict subKey label} {
     if {[llength $result] == 0} {
         INFO_MSG "No $label constraints specified (constraints.$subKey is empty)"
     } else {
-        INFO_MSG "Loading [llength $result] $label constraint file(s): $result"
+        INFO_MSG "Configured [llength $result] $label constraint file(s): $result"
     }
     return $result
 }
@@ -1601,81 +1697,139 @@ proc ::LiberoUtils::CollectSDCConstraints {iCfgDict} {
     if {[llength $synList] == 0 && [llength $parList] == 0 && [llength $timList] == 0} {
         INFO_MSG "No TIMING constraints specified (constraints.timing is empty)"
     } else {
-        INFO_MSG "Loaded SDC constraints (SYN: $synList | PAR: $parList | VER: $timList)"
+        INFO_MSG "Configured SDC constraints (SYN: $synList | PAR: $parList | VER: $timList)"
     }
 
     return [list $synList $parList $timList]
 }
 
+proc ::LiberoUtils::ResolveConstraintOrgPath {constraintMode buildDir buildSubDirs srcAbsPath} {
+    # In 'link' mode, organize_tool_files requires the full path to the linked source file in src/
+    if {$constraintMode eq "link"} {
+        return $srcAbsPath
+    }
+
+    # In 'import' mode, Libero copies the file into build/constraint/...
+    set tailName [file tail $srcAbsPath]
+    set expected [string map {"\\" "/"} [file normalize [file join $buildDir constraint {*}$buildSubDirs $tailName]]]
+    if {[file exists $expected]} {
+        return $expected
+    }
+
+    # Fallback search inside build/constraint in case Libero places -net_fdc / -ndc in a subfolder
+    set foundList [RGlob [list [file join $buildDir constraint]] [list $tailName]]
+    if {[llength $foundList] > 0} {
+        return [string map {"\\" "/"} [file normalize [lindex $foundList 0]]]
+    }
+
+    return $expected
+}
+
 proc ::LiberoUtils::LoadConstraints {iCfgDict iConstraintPath iBuildDir iTopLib} {
     global DebugThisScript
-    EnterProc $iTopLib
+    set mode [GetConstraintMode $iCfgDict]
+    EnterProc "$iTopLib (constraints.mode=$mode)"
 
-    set pdc_par_filelist [CollectListConstraints $iCfgDict io "IOCON"]
+    set pdc_par_filelist [CollectListConstraints $iCfgDict io        "IOCON"]
     lassign [CollectSDCConstraints $iCfgDict] sdc_syn_filelist sdc_par_filelist sdc_tim_filelist
     set fpc_par_filelist [CollectListConstraints $iCfgDict floorplan "FPCON"]
+    set fdc_syn_filelist [CollectListConstraints $iCfgDict fdc       "FDC (Synplify Netlist)"]
+    set ndc_syn_filelist [CollectListConstraints $iCfgDict ndc       "NDC (Compile Point)"]
 
-    set importArgs {}
+    # Resolve & verify all constraint source paths once (supports $ENV_VAR tokens and subpaths)
+    set resolvedMap [dict create]
+    set cmdArgs {}
+
     foreach fname $pdc_par_filelist {
-        set fpath [file join $iConstraintPath $fname]
-        if {![file exists $fpath]} {
-            error "IO constraint file not found: $fpath (configured in constraints.io)"
-        }
-        lappend importArgs -io_pdc $fpath
+        set fpath [ResolveSourceFilePath $fname $iConstraintPath "constraints.io"]
+        dict set resolvedMap [list io $fname] $fpath
+        lappend cmdArgs -io_pdc $fpath
     }
 
     set seenSdc [dict create]
     foreach fname [concat $sdc_syn_filelist $sdc_par_filelist $sdc_tim_filelist] {
         if {![dict exists $seenSdc $fname]} {
             dict set seenSdc $fname 1
-            set fpath [file join $iConstraintPath $fname]
-            if {![file exists $fpath]} {
-                error "Timing constraint file not found: $fpath (configured in constraints.timing)"
-            }
-            lappend importArgs -sdc $fpath
+            set fpath [ResolveSourceFilePath $fname $iConstraintPath "constraints.timing"]
+            dict set resolvedMap [list sdc $fname] $fpath
+            lappend cmdArgs -sdc $fpath
         }
     }
 
     foreach fname $fpc_par_filelist {
-        set fpath [file join $iConstraintPath $fname]
-        if {![file exists $fpath]} {
-            error "Floorplan constraint file not found: $fpath (configured in constraints.floorplan)"
+        set fpath [ResolveSourceFilePath $fname $iConstraintPath "constraints.floorplan"]
+        dict set resolvedMap [list fp $fname] $fpath
+        lappend cmdArgs -fp_pdc $fpath
+    }
+
+    foreach fname $fdc_syn_filelist {
+        set fpath [ResolveSourceFilePath $fname $iConstraintPath "constraints.fdc"]
+        dict set resolvedMap [list fdc $fname] $fpath
+        lappend cmdArgs -net_fdc $fpath
+    }
+
+    foreach fname $ndc_syn_filelist {
+        set fpath [ResolveSourceFilePath $fname $iConstraintPath "constraints.ndc"]
+        dict set resolvedMap [list ndc $fname] $fpath
+        lappend cmdArgs -ndc $fpath
+    }
+
+    # Execute create_links or import_files on constraint files only
+    if {[llength $cmdArgs] > 0} {
+        if {$mode eq "link"} {
+            INFO_MSG "Linking constraint files from source tree (create_links)"
+            DEBUG_MSG $DebugThisScript "create_links -convert_EDN_to_HDL 0 $cmdArgs"
+            create_links -convert_EDN_to_HDL 0 {*}$cmdArgs
+        } else {
+            INFO_MSG "Importing constraint files into build directory (import_files)"
+            DEBUG_MSG $DebugThisScript "import_files -convert_EDN_to_HDL 0 $cmdArgs"
+            import_files -convert_EDN_to_HDL 0 {*}$cmdArgs
         }
-        lappend importArgs -fp_pdc $fpath
     }
 
-    if {[llength $importArgs] > 0} {
-        DEBUG_MSG $DebugThisScript "import_files -convert_EDN_to_HDL 0 $importArgs"
-        import_files -convert_EDN_to_HDL 0 {*}$importArgs
-    }
-
+    # Organize PLACEROUTE constraints (SDC + IO_PDC + FP_PDC)
     set parArgs {}
     foreach fname $sdc_par_filelist {
-        lappend parArgs -file [file join $iBuildDir constraint [file tail $fname]]
+        set srcAbs [dict get $resolvedMap [list sdc $fname]]
+        lappend parArgs -file [ResolveConstraintOrgPath $mode $iBuildDir {} $srcAbs]
     }
     foreach fname $pdc_par_filelist {
-        lappend parArgs -file [file join $iBuildDir constraint io [file tail $fname]]
+        set srcAbs [dict get $resolvedMap [list io $fname]]
+        lappend parArgs -file [ResolveConstraintOrgPath $mode $iBuildDir {io} $srcAbs]
     }
     foreach fname $fpc_par_filelist {
-        lappend parArgs -file [file join $iBuildDir constraint fp [file tail $fname]]
+        set srcAbs [dict get $resolvedMap [list fp $fname]]
+        lappend parArgs -file [ResolveConstraintOrgPath $mode $iBuildDir {fp} $srcAbs]
     }
     if {[llength $parArgs] > 0} {
         DEBUG_MSG $DebugThisScript "organize_tool_files PLACEROUTE: $parArgs"
         organize_tool_files -tool {PLACEROUTE} {*}$parArgs -module $iTopLib -input_type {constraint}
     }
 
+    # Organize SYNTHESIZE constraints (SDC + FDC + NDC)
     set synArgs {}
     foreach fname $sdc_syn_filelist {
-        lappend synArgs -file [file join $iBuildDir constraint [file tail $fname]]
+        set srcAbs [dict get $resolvedMap [list sdc $fname]]
+        lappend synArgs -file [ResolveConstraintOrgPath $mode $iBuildDir {} $srcAbs]
+    }
+    foreach fname $fdc_syn_filelist {
+        set srcAbs [dict get $resolvedMap [list fdc $fname]]
+        lappend synArgs -file [ResolveConstraintOrgPath $mode $iBuildDir {} $srcAbs]
+    }
+    foreach fname $ndc_syn_filelist {
+        set srcAbs [dict get $resolvedMap [list ndc $fname]]
+        lappend synArgs -file [ResolveConstraintOrgPath $mode $iBuildDir {} $srcAbs]
     }
     if {[llength $synArgs] > 0} {
         DEBUG_MSG $DebugThisScript "organize_tool_files SYNTHESIZE: $synArgs"
         organize_tool_files -tool {SYNTHESIZE} {*}$synArgs -module $iTopLib -input_type {constraint}
     }
 
+    # Organize VERIFYTIMING constraints (SDC)
     set verArgs {}
     foreach fname $sdc_tim_filelist {
-        lappend verArgs -file [file join $iBuildDir constraint [file tail $fname]]
+        set srcAbs [dict get $resolvedMap [list sdc $fname]]
+        lappend verArgs -file [ResolveConstraintOrgPath $mode $iBuildDir {} $srcAbs]
     }
     if {[llength $verArgs] > 0} {
         DEBUG_MSG $DebugThisScript "organize_tool_files VERIFYTIMING: $verArgs"
@@ -1683,12 +1837,22 @@ proc ::LiberoUtils::LoadConstraints {iCfgDict iConstraintPath iBuildDir iTopLib}
     }
 }
 
-proc ::LiberoUtils::LoadRefKitConstraints {iVariables} {
-    EnterProc "$iVariables"
+proc ::LiberoUtils::LoadRefKitConstraints {iVariables {iCfgDict {}} {iConstraintPath ""}} {
+    set mode [expr {[dict size $iCfgDict] > 0 ? [GetConstraintMode $iCfgDict] : "import"}]
+    EnterProc "$iVariables (constraints.mode=$mode)"
 
     if {"SPLASHKIT" in $iVariables} {
-        INFO_MSG "Importing reference SPLASHKIT pinout constraint (SplashRefPinout.pdc)"
-        import_files -convert_EDN_to_HDL 0 -io_pdc "SplashRefPinout.pdc"
+        set refPinFile "SplashRefPinout.pdc"
+        if {$iConstraintPath ne "" && [file exists [file join $iConstraintPath $refPinFile]]} {
+            set refPinFile [string map {"\\" "/"} [file normalize [file join $iConstraintPath $refPinFile]]]
+        }
+        if {$mode eq "link"} {
+            INFO_MSG "Linking reference SPLASHKIT pinout constraint ($refPinFile)"
+            create_links -convert_EDN_to_HDL 0 -io_pdc $refPinFile
+        } else {
+            INFO_MSG "Importing reference SPLASHKIT pinout constraint ($refPinFile)"
+            import_files -convert_EDN_to_HDL 0 -io_pdc $refPinFile
+        }
     }
 }
 
@@ -1700,241 +1864,6 @@ proc ::LiberoUtils::DeriveConstraints {iCfgDict} {
         derive_constraints_sdc
     } else {
         INFO_MSG "Skipping derive_constraints_sdc (constraints.derive = 0)"
-    }
-}
-
-# ==============================================================================
-# TESTBENCH & SIMULATION
-# ==============================================================================
-
-proc ::LiberoUtils::RGlob {dirlist globlist} {
-    set result {}
-    set recurse {}
-    foreach dir $dirlist {
-        if {![file isdirectory $dir]} {
-            continue
-        }
-        foreach pattern $globlist {
-            lappend result {*}[glob -nocomplain -directory $dir -- $pattern]
-        }
-        foreach entry [glob -nocomplain -directory $dir -- *] {
-            if {[file isdirectory $entry]} {
-                set tail [file tail $entry]
-                if {$tail ne "." && $tail ne ".."} {
-                    lappend recurse $entry
-                }
-            }
-        }
-    }
-    if {[llength $recurse] > 0} {
-        lappend result {*}[RGlob $recurse $globlist]
-    }
-    return $result
-}
-
-proc ::LiberoUtils::FindTbName {iTbTcl} {
-    global DebugThisScript
-    EnterProc $iTbTcl
-
-    set fd [open $iTbTcl r]
-    set filecontent [read $fd 1048576]
-    close $fd
-
-    if {![regexp -line {^new_testbench_file_for_design(?::.*)?\s+-name\s+\{([^\}]+)\}} $filecontent -> tbName]} {
-        error "Could not extract testbench component name from $iTbTcl"
-    }
-    DEBUG_MSG $DebugThisScript "TbName = $tbName"
-    return $tbName
-}
-
-proc ::LiberoUtils::FindTbComponents {iBuildDir} {
-    global DebugThisScript
-    EnterProc $iBuildDir
-
-    set simCompDir [file join $iBuildDir component Actel Simulation]
-    if {![file isdirectory $simCompDir]} {
-        return {}
-    }
-
-    set allFiles [RGlob [list $simCompDir] {*.v *.vhd}]
-    set filtered [lsearch -all -inline -not $allFiles *param*]
-    DEBUG_MSG $DebugThisScript "TbComponents = $filtered"
-    return $filtered
-}
-
-proc ::LiberoUtils::GenerateTclTestbench {iCfgDict iResourceDir iBuildDir iTopLevel} {
-    EnterProc $iTopLevel
-
-    set tbScript [string trim [CfgGet $iCfgDict {testbench tcl_script} ""]]
-    if {$tbScript eq ""} {
-        INFO_MSG "No testbench.tcl_script specified in BuildCfg"
-        return
-    }
-
-    set fname [file join $iResourceDir $tbScript]
-    if {![file exists $fname]} {
-        error "Testbench Tcl script not found: $fname (configured in testbench.tcl_script)"
-    }
-
-    INFO_MSG "Sourcing SmartDesign testbench script: $fname"
-    source $fname
-    set tbname [FindTbName $fname]
-    generate_component -component_name $tbname -recursive 0
-
-    set ioCompList [FindTbComponents $iBuildDir]
-    set compDir [file join $iBuildDir component work $tbname]
-    if {![file isdirectory $compDir]} {
-        error "Missing generated testbench component directory: $compDir"
-    }
-
-    set tbHdlFound ""
-    foreach ext {.v .vhd .sv} {
-        set candidate [file join $compDir "${tbname}${ext}"]
-        if {[file exists $candidate]} {
-            set tbHdlFound $candidate
-            break
-        }
-    }
-    if {$tbHdlFound eq ""} {
-        error "Generated testbench HDL file (${tbname}.v/.vhd/.sv) not found in $compDir"
-    }
-    lappend ioCompList $tbHdlFound
-
-    set fileArgs {}
-    foreach elem $ioCompList {
-        lappend fileArgs -file $elem
-    }
-
-    set topPlusLib "${iTopLevel}::work"
-    organize_tool_files -tool {SIM_PRESYNTH}  {*}$fileArgs -module $topPlusLib -input_type {stimulus}
-    organize_tool_files -tool {SIM_POSTSYNTH} {*}$fileArgs -module $topPlusLib -input_type {stimulus}
-}
-
-proc ::LiberoUtils::GenerateSimTestbench {iCfgDict iResourceDir iBuildDir iTopLevel} {
-    global DebugThisScript
-    EnterProc $iTopLevel
-
-    set simFiles [CfgGet $iCfgDict {testbench sim_files} {}]
-    set importArgs {}
-
-    foreach f $simFiles {
-        set fTrim [string trim $f]
-        if {$fTrim eq ""} { continue }
-
-        set ext [string tolower [string trimleft [file extension $fTrim] "."]]
-        if {$ext in {v sv hdl vhd}} {
-            error "HDL file '$fTrim' listed in testbench.sim_files; move HDL stimulus files to testbench.stimuli_files."
-        }
-        set fpath [file join $iResourceDir simulation $fTrim]
-        if {![file exists $fpath]} {
-            error "Simulation file not found: $fpath (configured in testbench.sim_files)"
-        }
-        lappend importArgs -simulation $fpath
-    }
-
-    if {[llength $importArgs] == 0} {
-        INFO_MSG "No testbench.sim_files specified in BuildCfg"
-        return
-    }
-
-    INFO_MSG "Importing non-HDL simulation files"
-    DEBUG_MSG $DebugThisScript "import_files -convert_EDN_to_HDL 0 -library {work} $importArgs"
-    import_files -convert_EDN_to_HDL 0 -library {work} {*}$importArgs
-}
-
-proc ::LiberoUtils::GenerateStimuliTestbench {iCfgDict iResourceDir iBuildDir iTopLevel} {
-    global DebugThisScript
-    EnterProc $iTopLevel
-
-    set stimFiles  [CfgGet $iCfgDict {testbench stimuli_files} {}]
-    set passedList [CfgGet $iCfgDict {testbench stimuli_passed} {}]
-
-    set resourceStimDir [file join $iResourceDir stimulus]
-    set buildStimDir    [file join $iBuildDir stimulus]
-
-    set importArgs {}
-    foreach f $stimFiles {
-        set fTrim [string trim $f]
-        if {$fTrim eq ""} { continue }
-
-        set ext [string tolower [string trimleft [file extension $fTrim] "."]]
-        if {$ext ni {v sv hdl vhd svp}} {
-            error "Non-HDL file '$fTrim' listed in testbench.stimuli_files; move non-HDL files to testbench.sim_files."
-        }
-        set fpath [file join $resourceStimDir $fTrim]
-        if {![file exists $fpath]} {
-            error "Stimulus file not found: $fpath (configured in testbench.stimuli_files)"
-        }
-        lappend importArgs -stimulus $fpath
-    }
-
-    if {[llength $importArgs] == 0} {
-        INFO_MSG "No testbench.stimuli_files specified in BuildCfg"
-        return
-    }
-
-    INFO_MSG "Importing HDL stimulus files"
-    DEBUG_MSG $DebugThisScript "import_files -convert_EDN_to_HDL 0 -library {work} $importArgs"
-    import_files -convert_EDN_to_HDL 0 -library {work} {*}$importArgs
-
-    set orgArgs {}
-    foreach p $passedList {
-        set pTrim [string trim $p]
-        if {$pTrim ne ""} {
-            lappend orgArgs -file [file join $buildStimDir [file tail $pTrim]]
-        }
-    }
-
-    if {[llength $orgArgs] > 0} {
-        set topPlusLib "${iTopLevel}::work"
-        DEBUG_MSG $DebugThisScript "Organizing stimuli_passed: $orgArgs"
-        organize_tool_files -tool {SIM_PRESYNTH}  {*}$orgArgs -module $topPlusLib -input_type {stimulus}
-        organize_tool_files -tool {SIM_POSTSYNTH} {*}$orgArgs -module $topPlusLib -input_type {stimulus}
-    }
-}
-
-proc ::LiberoUtils::GenerateModelsimOptions {iCfgDict iResourceDir iBuildDir iTopLevel} {
-    global DebugThisScript
-    EnterProc $iTopLevel
-
-    set buildSimDir [file join $iBuildDir simulation]
-    set msCfg       [CfgGet $iCfgDict {testbench modelsim} {}]
-    set modArgs     {}
-
-    set customDo [string trim [CfgGet $msCfg {custom_do} ""]]
-    if {$customDo ne ""} {
-        lappend modArgs -use_automatic_do_file 0 -user_do_file [file join $buildSimDir [file tail $customDo]]
-    } else {
-        lappend modArgs -use_automatic_do_file 1
-    }
-
-    set includeDo [string trim [CfgGet $msCfg {include_do} ""]]
-    if {$includeDo ne ""} {
-        lappend modArgs -include_do_file TRUE -included_do_file [file join $buildSimDir [file tail $includeDo]]
-    } else {
-        lappend modArgs -include_do_file FALSE
-    }
-
-    set optMap {
-        module_name     -tb_module_name
-        log_all_signals -log_all_signals
-        time_unit       -timeunit
-        time_unit_base  -timeunit_base
-        precision       -precision
-        precision_base  -precision_base
-        runtime         -sim_runtime
-    }
-
-    dict for {cfgKey cliFlag} $optMap {
-        set val [string trim [CfgGet $msCfg [list $cfgKey] ""]]
-        if {$val ne ""} {
-            lappend modArgs $cliFlag $val
-        }
-    }
-
-    if {[llength $modArgs] > 0} {
-        DEBUG_MSG $DebugThisScript "set_modelsim_options $modArgs"
-        set_modelsim_options {*}$modArgs
     }
 }
 

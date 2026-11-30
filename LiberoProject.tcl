@@ -1,5 +1,5 @@
 # Script by LDC
-# Libero Template Source script tcl (Tcl Dict Architecture + Procedure Tracing)
+# Libero Template Source script tcl (Dict Architecture + Constraint Linking + Tracing)
 # To change Error, Warning, Info color Preferences->Log Window
 
 # Restore native Tcl 'source' first if re-running inside the same Libero GUI session
@@ -8,12 +8,13 @@ if {[info commands ::_source] ne ""} {
     rename ::_source ::source
 }
 
-set ConfigFileName "BuildCfg.tcl"
+# Supports either "BuildCfg" or "BuildCfg.tcl" in ../src
+set ConfigFileName "BuildCfg"
 
 # ######### SECONDARY PARAMS #############
 set resource_folder_rel_path "../src"
 set install_loc [defvar_get -name ACTEL_SW_DIR]
-set mss_config_loc [file normalize [file join $install_loc bin64 pfsoc_mss]]
+set mss_config_loc [file normalize [file join $install_loc bin64 pfasc_mss]]
 if {[info script] ne ""} {
     set local_dir [file dirname [file normalize [info script]]]
 } else {
@@ -29,12 +30,12 @@ set DefaultVault "C:/Microchip/Libero_SoC_2025.1/MegaVault/Libero_SoC_v2025.1_Me
 # Load LiberoUtils directly so line numbers stay exact and stale pkgIndex.tcl files cannot shadow edits
 package forget LiberoUtils
 source [file join $local_dir LiberoUtils.tcl]
-package require LiberoUtils 2.3
+package require LiberoUtils 2.5
 
 # #######################################################################################
 # ##### THIS source override avoids sourcing the same tcl in components multiple times
-# ##### when multiple *_recursive.tcl tops exist, supports native 'source -encoding ...'
-# ##### calls (used by Tcl's clock/msgcat libraries), evaluates in caller scope, and
+# ##### when multiple *_recursive.tcl tops exist (e.g. synthesis + testbench tops),
+# ##### supports native 'source -encoding ...' calls, evaluates in caller scope, and
 # ##### records the active sourced-file chain for crash diagnostics.
 # #######################################################################################
 
@@ -105,7 +106,7 @@ try {
     ::LiberoUtils::LogStage "Workspace & Configuration Initialization"
     ::LiberoUtils::EnsureFolderStructure $resource_folder_abs_path
 
-    # READ STRUCTURED DICT CONFIGURATION FILE, INITIALIZE LOGGING & SET OS ENV VARS #
+    # READ DICT CONFIGURATION, INITIALIZE LOGGING & APPLY OS ENVIRONMENT VARIABLES #
     set CfgDict [::LiberoUtils::LoadConfiguration $ConfigFileName $resource_folder_abs_path]
     ::LiberoUtils::InitLogging $CfgDict
     ::LiberoUtils::ApplyEnvironmentVars $CfgDict $local_dir
@@ -139,24 +140,20 @@ try {
         ::LiberoUtils::PullHssSubtree $CfgDict $local_dir $resource_folder_abs_path
         ::LiberoUtils::ImportMss $CfgDict $resource_folder_abs_path $mss_config_loc
 
-        # STAGE 4: HIERARCHY SOURCING & TOP-LEVEL SELECTION #
+        # STAGE 4: HIERARCHY SOURCING & TOP-LEVEL SELECTION (SYNTHESIS OR TESTBENCH TOPS) #
         ::LiberoUtils::LogStage "Design Hierarchy & Top-Level Setup"
         set TopLevelList [::LiberoUtils::SourceRecursiveTcl $local_dir $resource_folder_abs_path]
         ::LiberoUtils::DEBUG_MSG $DebugThisScript "Top Level list in main script: $TopLevelList"
 
-        if {[llength $TopLevelList] == 1} {
-            set ActualTop [lindex $TopLevelList 0]
-        } else {
-            set ActualTop [::LiberoUtils::PickTopLevel $CfgDict $TopLevelList]
-        }
+        set ActualTop [::LiberoUtils::PickTopLevel $CfgDict $TopLevelList $ParamsDict]
         set TopPlusLib "${ActualTop}::work"
         ::LiberoUtils::INFO_MSG "Setting design root module to $TopPlusLib"
         set_root -module $TopPlusLib
 
-        # STAGE 5: CONSTRAINTS #
-        ::LiberoUtils::LogStage "Constraint Import & Derivation"
+        # STAGE 5: CONSTRAINTS (LINK OR IMPORT) #
+        ::LiberoUtils::LogStage "Constraint Management & Derivation"
         ::LiberoUtils::LoadConstraints $CfgDict $constraint_path $build_dir $TopPlusLib
-        ::LiberoUtils::LoadRefKitConstraints $VariablesList
+        ::LiberoUtils::LoadRefKitConstraints $VariablesList $CfgDict $constraint_path
         ::LiberoUtils::DeriveConstraints $CfgDict
 
         save_project
@@ -166,14 +163,7 @@ try {
             ::LiberoUtils::DEBUG_MSG $DebugThisScript "sd_reset_layout skipped/note for $ActualTop: $layoutErr"
         }
 
-        # STAGE 6: SIMULATION & TESTBENCH SETUP #
-        ::LiberoUtils::LogStage "Testbench & Simulation Configuration"
-        ::LiberoUtils::GenerateTclTestbench     $CfgDict $resource_folder_abs_path $build_dir $ActualTop
-        ::LiberoUtils::GenerateSimTestbench     $CfgDict $resource_folder_abs_path $build_dir $ActualTop
-        ::LiberoUtils::GenerateStimuliTestbench $CfgDict $resource_folder_abs_path $build_dir $ActualTop
-        ::LiberoUtils::GenerateModelsimOptions  $CfgDict $resource_folder_abs_path $build_dir $ActualTop
-
-        # STAGE 7: HIERARCHY BUILD & TOOL CONFIGURATION #
+        # STAGE 6: HIERARCHY BUILD & TOOL CONFIGURATION #
         ::LiberoUtils::LogStage "Build Design Hierarchy & Configure Tools"
         build_design_hierarchy
 
@@ -188,7 +178,7 @@ try {
 
     if {"SKIP_BUILD" ni $VariablesList} {
 
-        # STAGE 8: SYNTHESIS, PLACE & ROUTE, AND TIMING VERIFICATION #
+        # STAGE 7: SYNTHESIS, PLACE & ROUTE, AND TIMING VERIFICATION #
         ::LiberoUtils::LogStage "Build Execution (Synth / PlaceRoute / Timing)"
 
         ::LiberoUtils::SourceScript $CfgDict pre_synth $resource_folder_abs_path
@@ -216,7 +206,7 @@ try {
 
     if {"SKIP_PROG" ni $VariablesList} {
 
-        # STAGE 9: BITSTREAM & PROGRAMMING GENERATION #
+        # STAGE 8: BITSTREAM & PROGRAMMING GENERATION #
         ::LiberoUtils::LogStage "Programming Data & Bitstream Generation"
 
         ::LiberoUtils::RunTool $CfgDict GENERATEPROGRAMMINGDATA
