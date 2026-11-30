@@ -11,6 +11,7 @@ namespace eval ::LiberoUtils {
         DefaultConfig \
         CfgGet \
         LoadConfiguration \
+        ApplyEnvironmentVars \
         InitLogging \
         FinalizeLogging \
         LogStage \
@@ -51,8 +52,8 @@ namespace eval ::LiberoUtils {
         PullHssSubtree \
         CheckVault
 
-    variable version 2.2
-    variable MyDescription "LiberoUtils (Dict Architecture + Procedure & Stack Tracing)"
+    variable version 2.3
+    variable MyDescription "LiberoUtils (Dict Architecture + OS Env Management + Tracing)"
     variable home [file dirname [file normalize [info script]]]
 
     # Shared component tracking & sourced-file stack for error tracing
@@ -61,6 +62,12 @@ namespace eval ::LiberoUtils {
     array set sharedOwner {}
     variable sourcedFileStack {}
     variable failedSourcedChain {}
+
+    # Tracks env vars set by this script across repeated runs in the same Libero GUI session
+    variable scriptManagedEnvVars
+    if {![info exists scriptManagedEnvVars]} {
+        set scriptManagedEnvVars [dict create]
+    }
 
     # Logging, procedure tracking & stage timing state
     variable currentStage "Initialization"
@@ -75,6 +82,7 @@ namespace eval ::LiberoUtils {
     # Schema paths whose values are nested sub-dicts (rather than scalar/list leaves)
     variable nestedDictPaths {
         {logging}
+        {environment}
         {project}
         {device}
         {constraints}
@@ -185,7 +193,6 @@ proc ::LiberoUtils::WriteLogLine {level msg} {
 
     set hasLogFile [expr {[info exists mylog] && $mylog ne "" && $mylog ne "stdout"}]
 
-    # Always print INFO/WARN/ERROR/STAGE/PROC to Libero GUI console; print DEBUG if stdout-only or debug_to_console=1
     if {$level ne "DEBUG" || !$hasLogFile || $debugToConsole == 1} {
         puts $line
     }
@@ -363,7 +370,6 @@ proc ::LiberoUtils::FormatErrorStack {errStack} {
     return $lines
 }
 
-# Zero-dependency crash reporter: never calls WriteLogLine so logger errors cannot mask tracebacks
 proc ::LiberoUtils::EmergencyEmitLines {linesList} {
     global mylog
     foreach ln $linesList {
@@ -461,6 +467,10 @@ proc ::LiberoUtils::DefaultConfig {} {
             debug_to_console 0
             trace_procs      1
         }
+        environment {
+            persist_os 1
+            vars       {}
+        }
         project {
             name           ""
             top_level      ""
@@ -515,7 +525,7 @@ proc ::LiberoUtils::DefaultConfig {} {
                 active_implementation      ""
                 auto_compile_point         ""
                 block_mode                 ""
-                cdc_min_regs               CDC_MIN_NUM_SYNC_REGS
+                cdc_min_regs               ""
                 cdc_report                 ""
                 clock_async                ""
                 clock_data                 ""
@@ -580,141 +590,6 @@ proc ::LiberoUtils::DefaultConfig {} {
                 post_placeroute ""
                 post_prog_data  ""
                 post_prog_file  ""
-            }
-        }
-    }
-}
-
-# Fix default cdc_min_regs back to empty string inside DefaultConfig
-namespace eval ::LiberoUtils {
-    proc DefaultConfig {} {
-        return {
-            logging {
-                debug            0
-                logfile          ""
-                debug_to_console 0
-                trace_procs      1
-            }
-            project {
-                name           ""
-                top_level      ""
-                vault_location ""
-                version_tested ""
-            }
-            device {
-                family                  ""
-                die                     ""
-                package                 ""
-                speed                   ""
-                part_range              ""
-                voltage                 ""
-                io_default_std          "LVCMOS 1.8V"
-                pll_supply              ""
-                vdd_ramp_time           ""
-                restrict_location_pins  1
-                reserve_migration_pins  1
-                restrict_probe_pins     0
-                restrict_spi_pins       0
-                sys_ctrl_suspend_mode   0
-            }
-            constraints {
-                derive    1
-                io        {}
-                floorplan {}
-                timing    {}
-            }
-            soc {
-                mss_cfg ""
-                hss_tag ""
-            }
-            testbench {
-                tcl_script     ""
-                sim_files      {}
-                stimuli_files  {}
-                stimuli_passed {}
-                modelsim {
-                    module_name     ""
-                    custom_do       ""
-                    include_do      ""
-                    log_all_signals ""
-                    time_unit       ""
-                    time_unit_base  ""
-                    precision       ""
-                    precision_base  ""
-                    runtime         ""
-                }
-            }
-            tools {
-                synthesize {
-                    active_implementation      ""
-                    auto_compile_point         ""
-                    block_mode                 ""
-                    cdc_min_regs               ""
-                    cdc_report                 ""
-                    clock_async                ""
-                    clock_data                 ""
-                    clock_gate_enable          ""
-                    clock_gate_thresh_global   ""
-                    clock_gate_thresh_row      ""
-                    clock_global               ""
-                    gb_count                   ""
-                    gb_max_rclkint_insertion   ""
-                    min_fanout_rclkint         ""
-                    ram_opt_power              ""
-                    retiming                   ""
-                    rom_to_logic               ""
-                    seq_shift_to_uram          ""
-                    synplify_options           ""
-                    synplify_tcl_file          ""
-                }
-                placeroute {
-                    timing_driven    ""
-                    power_driven     ""
-                    io_reg_combining ""
-                    gb_demotion      ""
-                    replication      ""
-                    effort_level     ""
-                    repair_min_delay ""
-                }
-                verifytiming {
-                    constraints_coverage                 ""
-                    format                               ""
-                    max_expanded_paths_timing            ""
-                    max_expanded_paths_violation         ""
-                    max_parallel_paths_timing            ""
-                    max_parallel_paths_violation         ""
-                    max_paths_interactive_report         ""
-                    max_paths_timing                     ""
-                    max_paths_violation                  ""
-                    max_timing_fast_hv_lt                ""
-                    max_timing_multi_corner              ""
-                    max_timing_slow_lv_ht                ""
-                    max_timing_slow_lv_lt                ""
-                    max_timing_violations_fast_hv_lt     ""
-                    max_timing_violations_multi_corner   ""
-                    max_timing_violations_slow_lv_ht     ""
-                    max_timing_violations_slow_lv_lt     ""
-                    min_timing_fast_hv_lt                ""
-                    min_timing_multi_corner              ""
-                    min_timing_slow_lv_ht                ""
-                    min_timing_slow_lv_lt                ""
-                    min_timing_violations_fast_hv_lt     ""
-                    min_timing_violations_multi_corner   ""
-                    min_timing_violations_slow_lv_ht     ""
-                    min_timing_violations_slow_lv_lt     ""
-                    slack_threshold_violation            ""
-                    smart_interactive                    ""
-                }
-            }
-            flow {
-                commands {}
-                hooks {
-                    pre_synth       ""
-                    post_synth      ""
-                    post_placeroute ""
-                    post_prog_data  ""
-                    post_prog_file  ""
-                }
             }
         }
     }
@@ -789,6 +664,11 @@ proc ::LiberoUtils::LoadConfiguration {cfg_file {src_dir "../src"}} {
         error "Syntax error in $cfg_path: unbalanced braces '{...}' or quotes '\"...\"'."
     }
 
+    # Catch unescaped Windows backslashes inside double quotes (e.g. "C:\MYPATH" -> Tcl eats \M or turns \t into TAB)
+    if {[regexp {\x22[A-Za-z]:\\[^\x22\\]} $cleanBody badWinStr]} {
+        error "Unescaped Windows backslash inside double quotes in $cfg_path near '$badWinStr...'. Tcl interprets '\\t', '\\n', etc. inside quotes; use forward slashes (\"C:/MYPATH\") or braces ({C:\\MYPATH})."
+    }
+
     # Support either direct top-level dict keys OR 'set BuildCfg { ... }'
     if {![catch {llength $cleanBody} topLen] && $topLen == 3 && [lindex $cleanBody 0] eq "set"} {
         set userDict [lindex $cleanBody 2]
@@ -822,7 +702,371 @@ proc ::LiberoUtils::LoadConfiguration {cfg_file {src_dir "../src"}} {
         }
     }
 
+    # Validate environment.vars entries
+    set rawEnvVars [CfgGet $cfg {environment vars} {}]
+    if {![info complete $rawEnvVars] || [catch {llength $rawEnvVars}]} {
+        error "BuildCfg error: 'environment.vars' is not a valid Tcl list in $cfg_path."
+    }
+    foreach entry $rawEnvVars {
+        if {[catch {dict size $entry}] || ![dict exists $entry name] || (![dict exists $entry value] && ![dict exists $entry default])} {
+            error "BuildCfg error: Each entry in 'environment.vars' must be a dict with 'name' and 'value', e.g. {name \"SOC_SRC_ROOT\" value \"C:/MYPATH\"}"
+        }
+    }
+
     return $cfg
+}
+
+# ==============================================================================
+# OS ENVIRONMENT VARIABLE MANAGEMENT & VALIDATION
+# ==============================================================================
+
+proc ::LiberoUtils::ExpandEnvTokens {rawStr selfVarName} {
+    set out $rawStr
+    set guard 0
+    while {[incr guard] <= 12} {
+        if {[regexp {\$\{([A-Za-z_][A-Za-z0-9_]*)\}} $out match refName] ||
+            [regexp {%([A-Za-z_][A-Za-z0-9_]*)%} $out match refName] ||
+            [regexp {\$([A-Za-z_][A-Za-z0-9_]*)} $out match refName]} {
+            if {[string equal -nocase $refName $selfVarName]} {
+                error "Self/circular environment variable reference '$match' detected while resolving env($selfVarName) = '$rawStr'."
+            }
+            if {![info exists ::env($refName)] || [string trim $::env($refName)] eq ""} {
+                error "Environment reference '$match' inside env($selfVarName) value '$rawStr' refers to unset or empty env($refName)."
+            }
+            set refVal [string trim [string trim $::env($refName)] "\x22"]
+            set out [string map [list $match $refVal] $out]
+        } else {
+            break
+        }
+    }
+    if {$guard > 12} {
+        error "Circular or overly deep (>12) environment variable expansion in '$rawStr' for env($selfVarName)."
+    }
+    return $out
+}
+
+proc ::LiberoUtils::NormalizeAndValidatePath {rawPath anchorDir varName isWindows} {
+    # Catch control characters produced by Tcl backslash escapes like \t, \n, \r, \b, \f
+    if {[regexp {[\x00-\x1F\x7F]} $rawPath]} {
+        error "Value for env($varName) contains control characters (caused by unescaped backslashes like \\t or \\n). Use forward slashes (\"C:/MYPATH\") or braces ({C:\\MYPATH})."
+    }
+
+    # Catch drive-relative paths on Windows like "C:MYPATH" (caused by stripped backslashes in "C:\MYPATH")
+    if {$isWindows && [regexp {^[A-Za-z]:[^/\\]} $rawPath]} {
+        error "Invalid Windows drive-relative path '$rawPath' for env($varName) (missing '/' after drive colon). Use \"C:/MYPATH\"."
+    }
+
+    # Catch illegal filename/path characters
+    if {[regexp {[<>|?*\x22]} $rawPath]} {
+        error "Path '$rawPath' for env($varName) contains illegal characters (< > | ? * \")."
+    }
+    if {$isWindows && [string length $rawPath] > 2} {
+        set afterDrive [expr {[regexp {^[A-Za-z]:} $rawPath] ? [string range $rawPath 2 end] : $rawPath}]
+        if {[string first ":" $afterDrive] != -1} {
+            error "Path '$rawPath' for env($varName) contains an invalid ':' character outside the drive letter."
+        }
+    }
+
+    # Resolve ~, relative paths against anchorDir, or absolute paths, using forward slashes
+    set slashClean [string map {"\\" "/"} $rawPath]
+    if {[string index $slashClean 0] eq "~"} {
+        if {[catch {file normalize $slashClean} norm]} {
+            error "Cannot expand '~' home directory in path '$rawPath' for env($varName): $norm"
+        }
+    } elseif {[file pathtype $slashClean] eq "relative"} {
+        set norm [file normalize [file join $anchorDir $slashClean]]
+    } else {
+        set norm [file normalize $slashClean]
+    }
+    set norm [string map {"\\" "/"} $norm]
+
+    # Strip trailing '/' unless root ("/" or "C:/")
+    if {[string length $norm] > 1 && ![regexp {^[A-Za-z]:/$} $norm]} {
+        set norm [string trimright $norm "/"]
+    }
+
+    # Verify Windows drive/volume root exists first for clearer diagnostics
+    if {$isWindows && [regexp {^([A-Za-z]:)/} $norm -> driveRoot]} {
+        if {![file isdirectory "${driveRoot}/"]} {
+            error "Drive '${driveRoot}/' in env($varName) path '$norm' does not exist or is not mounted."
+        }
+    }
+
+    return $norm
+}
+
+proc ::LiberoUtils::ReadWindowsUserEnv {varName outValVar} {
+    upvar 1 $outValVar outVal
+    set outVal ""
+
+    if {![catch {package require registry}]} {
+        if {![catch {registry get {HKEY_CURRENT_USER\Environment} $varName} regVal]} {
+            set outVal $regVal
+            return 1
+        }
+        return 0
+    }
+
+    if {![catch {exec reg query "HKCU\\Environment" /v $varName} regOut]} {
+        foreach line [split $regOut "\n"] {
+            if {[regexp -nocase "^\\s*[regsub -all {([\\^$.|?*+()\[\]{}])} $varName {\\\1}]\\s+REG_(?:EXPAND_)?SZ\\s+(.*)$" [string trimright $line "\r"] -> parsedVal]} {
+                set outVal $parsedVal
+                return 1
+            }
+        }
+    }
+    return 0
+}
+
+proc ::LiberoUtils::PersistWindowsUserEnv {varName finalVal} {
+    # Skip slow writes/broadcasts if Windows HKCU\Environment already holds the exact value
+    set existingOsVal ""
+    if {[ReadWindowsUserEnv $varName existingOsVal] && $existingOsVal eq $finalVal} {
+        DEBUG_MSG $::DebugThisScript "Windows User Environment (HKCU\\Environment) already has $varName = '$finalVal'"
+        return
+    }
+
+    if {[string length $finalVal] >= 1024} {
+        WARN_MSG "env($varName) length ([string length $finalVal] chars) exceeds Windows setx 1024-char limit; writing via registry without setx."
+    }
+
+    set wroteOk 0
+    set lastErr ""
+
+    # Write directly via Tcl registry package or reg.exe first (no truncation or leading '-'/'/' flag issues)
+    if {![catch {package require registry}]} {
+        if {![catch {registry set {HKEY_CURRENT_USER\Environment} $varName $finalVal sz} regErr]} {
+            set wroteOk 1
+        } else {
+            set lastErr $regErr
+        }
+    } else {
+        if {![catch {exec reg add "HKCU\\Environment" /v $varName /t REG_SZ /d $finalVal /f} regErr]} {
+            set wroteOk 1
+        } else {
+            set lastErr $regErr
+        }
+    }
+
+    # Broadcast WM_SETTINGCHANGE via setx when safe so Windows Explorer / new shells pick it up immediately
+    if {[string length $finalVal] < 1000 && [string index $finalVal 0] ni {"-" "/"}} {
+        if {![catch {exec setx $varName $finalVal} setxErr]} {
+            set wroteOk 1
+        } elseif {!$wroteOk} {
+            set lastErr $setxErr
+        }
+    }
+
+    # Verify readback from HKCU\Environment
+    set verifyOsVal ""
+    if {$wroteOk && [ReadWindowsUserEnv $varName verifyOsVal] && $verifyOsVal eq $finalVal} {
+        INFO_MSG "Persisted env($varName) = '$finalVal' into Windows OS User Environment (HKCU\\Environment)"
+    } else {
+        WARN_MSG "Active process env($varName) = '$finalVal' is set, but persisting to Windows HKCU\\Environment could not be verified ($lastErr)."
+    }
+}
+
+proc ::LiberoUtils::ApplyEnvironmentVars {iCfgDict iAnchorDir} {
+    variable scriptManagedEnvVars
+    EnterProc "anchor=$iAnchorDir"
+
+    if {$iAnchorDir eq "" || ![file isdirectory $iAnchorDir]} {
+        error "ApplyEnvironmentVars requires an existing anchor directory (got '$iAnchorDir')."
+    }
+    set anchorAbs [string map {"\\" "/"} [file normalize $iAnchorDir]]
+    set isWindows [expr {[string equal -nocase $::tcl_platform(platform) "windows"]}]
+
+    set persistOs [expr {[string trim [CfgGet $iCfgDict {environment persist_os} 1]] eq "0" ? 0 : 1}]
+    set entries   [CfgGet $iCfgDict {environment vars} {}]
+
+    if {[llength $entries] == 0} {
+        DEBUG_MSG $::DebugThisScript "No environment variables configured (environment.vars is empty)"
+        return
+    }
+
+    set protectedVars {
+        PATH SYSTEMROOT WINDIR COMSPEC PATHEXT TEMP TMP
+        USERPROFILE HOME HOMEDRIVE HOMEPATH USERNAME OS PROCESSOR_ARCHITECTURE
+        ACTEL_SW_DIR TCL_LIBRARY TK_LIBRARY
+        LM_LICENSE_FILE SNPSLMD_LICENSE_FILE MGLS_LICENSE_FILE SALT_LICENSE_SERVER
+    }
+
+    set allowedEntryKeys {
+        name value default overwrite is_path must_exist expected_type create_if_missing persist_os
+    }
+
+    set seenVars [dict create]
+
+    foreach entry $entries {
+        if {[catch {dict size $entry}]} {
+            error "Malformed dictionary entry in environment.vars: '$entry'"
+        }
+
+        # Warn on misspelled per-entry keys so typos like 'overwirte' or 'val' are never silently ignored
+        dict for {ek ev} $entry {
+            if {$ek ni $allowedEntryKeys} {
+                error "Unknown key '$ek' in environment.vars entry '$entry'. Valid keys: $allowedEntryKeys"
+            }
+        }
+
+        set varName [string trim [CfgGet $entry {name} ""]]
+        if {$varName eq ""} {
+            error "Empty 'name' key in environment.vars entry: '$entry'"
+        }
+        if {![regexp {^[A-Za-z_][A-Za-z0-9_]*$} $varName]} {
+            error "Invalid environment variable name '$varName' in BuildCfg (use ASCII letters, digits, and '_', not starting with a digit)."
+        }
+
+        set normKey [expr {$isWindows ? [string toupper $varName] : $varName}]
+        if {[string toupper $varName] in $protectedVars} {
+            error "Refusing to modify protected OS/Libero/License environment variable '$varName' from BuildCfg."
+        }
+        if {[dict exists $seenVars $normKey]} {
+            error "Duplicate environment variable '$varName' defined more than once in BuildCfg 'environment.vars'."
+        }
+        dict set seenVars $normKey 1
+
+        # Prefer 'value', fall back to 'default' if provided
+        if {[dict exists $entry value]} {
+            set rawCfgVal [CfgGet $entry {value} ""]
+        } else {
+            set rawCfgVal [CfgGet $entry {default} ""]
+        }
+
+        # Check raw string for control chars BEFORE string trim strips leading/trailing \t or \n!
+        if {[regexp {[\x00-\x1F\x7F]} $rawCfgVal]} {
+            error "Value for env($varName) contains control characters (likely unescaped backslashes like \\t or \\n inside quotes). Use forward slashes (\"C:/MYPATH\")."
+        }
+
+        set cleanCfgVal [string trim [string trim $rawCfgVal] "\x22"]
+        if {$cleanCfgVal eq ""} {
+            error "Value for env($varName) in BuildCfg must not be empty."
+        }
+
+        set overwrite     [expr {[string trim [CfgGet $entry {overwrite} 1]] eq "0" ? 0 : 1}]
+        set isPath        [expr {[string trim [CfgGet $entry {is_path} 1]] eq "0" ? 0 : 1}]
+        set mustExist     [expr {[string trim [CfgGet $entry {must_exist} $isPath]] eq "0" ? 0 : 1}]
+        set expectedType  [string tolower [string trim [CfgGet $entry {expected_type} [expr {$isPath ? "dir" : "any"}]]]]
+        set createMissing [expr {[string trim [CfgGet $entry {create_if_missing} 0]] eq "1" ? 1 : 0}]
+        set entryPersist  [expr {[string trim [CfgGet $entry {persist_os} $persistOs]] eq "0" ? 0 : 1}]
+
+        if {$expectedType ni {"dir" "file" "any"}} {
+            error "Invalid expected_type '$expectedType' for env($varName) (must be 'dir', 'file', or 'any')."
+        }
+
+        # Detect any existing variable in ::env (including case-insensitive matches on Windows)
+        set existingKeys {}
+        set rawExisting ""
+        if {[info exists ::env($varName)]} {
+            lappend existingKeys $varName
+            set rawExisting $::env($varName)
+        }
+        if {$isWindows} {
+            foreach k [array names ::env] {
+                if {[string equal -nocase $k $varName] && $k ni $existingKeys} {
+                    lappend existingKeys $k
+                    if {$rawExisting eq ""} {
+                        set rawExisting $::env($k)
+                    }
+                }
+            }
+        }
+        set cleanExisting [string trim [string trim $rawExisting] "\x22"]
+        set wasSetByScript [dict exists $scriptManagedEnvVars $normKey]
+
+        # Resolve whether BuildCfg value or pre-existing external OS value applies
+        if {[llength $existingKeys] > 0 && $cleanExisting ne "" && $overwrite == 0 && !$wasSetByScript} {
+            set expanded [ExpandEnvTokens $cleanExisting $varName]
+            set sourceTag "pre-existing OS environment (overwrite=0)"
+        } else {
+            set expanded [ExpandEnvTokens $cleanCfgVal $varName]
+            set sourceTag "BuildCfg"
+        }
+
+        if {$isPath} {
+            set finalVal [NormalizeAndValidatePath $expanded $anchorAbs $varName $isWindows]
+
+            if {![file exists $finalVal]} {
+                if {$createMissing && $expectedType ne "file"} {
+                    if {[catch {file mkdir $finalVal} mkErr]} {
+                        error "Failed to create directory '$finalVal' for env($varName): $mkErr"
+                    }
+                    INFO_MSG "Created missing directory for env($varName): $finalVal"
+                } elseif {$mustExist} {
+                    error "Path for env($varName) (from $sourceTag) does not exist on disk: '$finalVal'"
+                } else {
+                    WARN_MSG "Path for env($varName) (from $sourceTag) does not currently exist on disk: '$finalVal'"
+                }
+            }
+
+            if {[file exists $finalVal]} {
+                if {$expectedType eq "dir" && ![file isdirectory $finalVal]} {
+                    error "Path for env($varName) exists but is NOT a directory: '$finalVal' (set expected_type \"file\" if pointing to a file)."
+                }
+                if {$expectedType eq "file" && ![file isfile $finalVal]} {
+                    error "Path for env($varName) exists but is NOT a regular file: '$finalVal'."
+                }
+                if {![file readable $finalVal]} {
+                    error "Path for env($varName) is not readable (check OS permissions): '$finalVal'."
+                }
+            }
+
+            # EDA / Tcl portability hazard checks
+            if {[regexp {[^\x20-\x7E]} $finalVal]} {
+                WARN_MSG "env($varName) path '$finalVal' contains non-ASCII characters which may cause Libero/Synplify failures."
+            }
+            if {[regexp {[\[\]\{\}\$;]} $finalVal]} {
+                WARN_MSG "env($varName) path '$finalVal' contains Tcl/SDC special characters (\[\]\{\}\$;) which may break tool scripts."
+            }
+            if {[string first " " $finalVal] != -1} {
+                WARN_MSG "env($varName) path '$finalVal' contains spaces; ensure linked paths in Tcl/ModelSim scripts are quoted or braced."
+            }
+            if {$isWindows && [string length $finalVal] >= 90} {
+                WARN_MSG "env($varName) path '$finalVal' is [string length $finalVal] chars (>= 90); deep paths on Windows may hit Libero path limits."
+            }
+        } else {
+            set finalVal $expanded
+        }
+
+        # Log clearly if replacing a different pre-existing OS value
+        if {$cleanExisting ne "" && !$wasSetByScript} {
+            set cmpExisting [expr {$isPath ? [string map {"\\" "/"} [string trimright $cleanExisting "/\\"]] : $cleanExisting}]
+            set isSame [expr {$isWindows ? [string equal -nocase $cmpExisting $finalVal] : ($cmpExisting eq $finalVal)}]
+            if {!$isSame && $sourceTag eq "BuildCfg"} {
+                WARN_MSG "Updating pre-existing env($varName): '$cleanExisting' -> '$finalVal'"
+            }
+        }
+
+        # Clean up any case-mismatched duplicate keys on Windows before setting exact varName
+        foreach oldKey $existingKeys {
+            if {$oldKey ne $varName} {
+                catch {unset ::env($oldKey)}
+            }
+        }
+
+        # Set process environment variable and verify immediate readback
+        if {[catch {set ::env($varName) $finalVal} setErr]} {
+            error "Failed setting process ::env($varName) to '$finalVal': $setErr"
+        }
+        if {![info exists ::env($varName)] || $::env($varName) ne $finalVal} {
+            error "Readback verification failed for ::env($varName): expected '$finalVal'."
+        }
+
+        if {$sourceTag eq "BuildCfg"} {
+            dict set scriptManagedEnvVars $normKey $finalVal
+        }
+
+        INFO_MSG "Set active OS process env($varName) = '$finalVal' (source: $sourceTag)"
+
+        # Persist to Windows User Environment (HKCU\Environment) if enabled
+        if {$entryPersist} {
+            if {$isWindows} {
+                PersistWindowsUserEnv $varName $finalVal
+            } else {
+                DEBUG_MSG $::DebugThisScript "Linux/Unix detected: env($varName) is active for Libero and all child tools in this session."
+            }
+        }
+    }
 }
 
 # ==============================================================================
@@ -1067,7 +1311,6 @@ proc ::LiberoUtils::DownloadCores {iCore2Download} {
         set repoFolder [AssociateRepo $coreClass]
         DEBUG_MSG $DebugThisScript "Core=$core | RepoFolder=$repoFolder"
 
-        # SystemBuilder itself is not downloadable
         if {$coreIp ne "SystemBuilder"} {
             INFO_MSG "Ensuring core in vault: $core (repo: $repoFolder)"
             download_core -vlnv $core -location "www.microchip-ip.com/repositories/$repoFolder"
@@ -1372,7 +1615,6 @@ proc ::LiberoUtils::LoadConstraints {iCfgDict iConstraintPath iBuildDir iTopLib}
     lassign [CollectSDCConstraints $iCfgDict] sdc_syn_filelist sdc_par_filelist sdc_tim_filelist
     set fpc_par_filelist [CollectListConstraints $iCfgDict floorplan "FPCON"]
 
-    # Build deduplicated import arguments and verify constraint files exist on disk
     set importArgs {}
     foreach fname $pdc_par_filelist {
         set fpath [file join $iConstraintPath $fname]
@@ -1407,7 +1649,6 @@ proc ::LiberoUtils::LoadConstraints {iCfgDict iConstraintPath iBuildDir iTopLib}
         import_files -convert_EDN_to_HDL 0 {*}$importArgs
     }
 
-    # Organize PLACEROUTE constraints
     set parArgs {}
     foreach fname $sdc_par_filelist {
         lappend parArgs -file [file join $iBuildDir constraint [file tail $fname]]
@@ -1423,7 +1664,6 @@ proc ::LiberoUtils::LoadConstraints {iCfgDict iConstraintPath iBuildDir iTopLib}
         organize_tool_files -tool {PLACEROUTE} {*}$parArgs -module $iTopLib -input_type {constraint}
     }
 
-    # Organize SYNTHESIZE constraints
     set synArgs {}
     foreach fname $sdc_syn_filelist {
         lappend synArgs -file [file join $iBuildDir constraint [file tail $fname]]
@@ -1433,7 +1673,6 @@ proc ::LiberoUtils::LoadConstraints {iCfgDict iConstraintPath iBuildDir iTopLib}
         organize_tool_files -tool {SYNTHESIZE} {*}$synArgs -module $iTopLib -input_type {constraint}
     }
 
-    # Organize VERIFYTIMING constraints
     set verArgs {}
     foreach fname $sdc_tim_filelist {
         lappend verArgs -file [file join $iBuildDir constraint [file tail $fname]]

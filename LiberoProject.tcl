@@ -8,7 +8,7 @@ if {[info commands ::_source] ne ""} {
     rename ::_source ::source
 }
 
-set ConfigFileName "BuildCfg"
+set ConfigFileName "BuildCfg.tcl"
 
 # ######### SECONDARY PARAMS #############
 set resource_folder_rel_path "../src"
@@ -29,7 +29,7 @@ set DefaultVault "C:/Microchip/Libero_SoC_2025.1/MegaVault/Libero_SoC_v2025.1_Me
 # Load LiberoUtils directly so line numbers stay exact and stale pkgIndex.tcl files cannot shadow edits
 package forget LiberoUtils
 source [file join $local_dir LiberoUtils.tcl]
-package require LiberoUtils 2.2
+package require LiberoUtils 2.3
 
 # #######################################################################################
 # ##### THIS source override avoids sourcing the same tcl in components multiple times
@@ -105,9 +105,10 @@ try {
     ::LiberoUtils::LogStage "Workspace & Configuration Initialization"
     ::LiberoUtils::EnsureFolderStructure $resource_folder_abs_path
 
-    # READ STRUCTURED DICT CONFIGURATION FILE & INITIALIZE LOGGING #
+    # READ STRUCTURED DICT CONFIGURATION FILE, INITIALIZE LOGGING & SET OS ENV VARS #
     set CfgDict [::LiberoUtils::LoadConfiguration $ConfigFileName $resource_folder_abs_path]
     ::LiberoUtils::InitLogging $CfgDict
+    ::LiberoUtils::ApplyEnvironmentVars $CfgDict $local_dir
 
     # PRINT MERGED CONFIGURATION DICT TO DEBUG LOG #
     ::LiberoUtils::DEBUG_DICT $DebugThisScript $CfgDict "CfgDict"
