@@ -1,12 +1,17 @@
 # Script by LDC
-# Libero Template Source script tcl (Dict Architecture + Constraint Linking + Tracing)
+# Libero Template Source script tcl (Dict Architecture + Decoupled Linking + Tracing)
 # To change Error, Warning, Info color Preferences->Log Window
 
-# Restore native Tcl 'source' first if re-running inside the same Libero GUI session
-if {[info commands ::_source] ne ""} {
-    rename ::source ""
-    rename ::_source ::source
+# Restore native Tcl/Libero commands first if re-running inside the same Libero GUI session
+foreach _wrappedCmd {source import_files create_links import_mss_component} {
+    if {[info commands ::_${_wrappedCmd}] ne ""} {
+        if {[info commands ::${_wrappedCmd}] ne ""} {
+            rename ::${_wrappedCmd} ""
+        }
+        rename ::_${_wrappedCmd} ::${_wrappedCmd}
+    }
 }
+unset -nocomplain _wrappedCmd
 
 # Supports either "BuildCfg" or "BuildCfg.tcl" in ../src
 set ConfigFileName "BuildCfg"
@@ -30,13 +35,15 @@ set DefaultVault "C:/Microchip/Libero_SoC_2025.1/MegaVault/Libero_SoC_v2025.1_Me
 # Load LiberoUtils directly so line numbers stay exact and stale pkgIndex.tcl files cannot shadow edits
 package forget LiberoUtils
 source [file join $local_dir LiberoUtils.tcl]
-package require LiberoUtils 2.5
+package require LiberoUtils 2.6
 
 # #######################################################################################
-# ##### THIS source override avoids sourcing the same tcl in components multiple times
-# ##### when multiple *_recursive.tcl tops exist (e.g. synthesis + testbench tops),
-# ##### supports native 'source -encoding ...' calls, evaluates in caller scope, and
-# ##### records the active sourced-file chain for crash diagnostics.
+# ##### COMMAND WRAPPERS:
+# ##### 1. ::source         -> deduplicates shared */components/*.tcl across *_recursive.tcl
+# #####                        tops, supports 'source -encoding ...', and tracks call stacks.
+# ##### 2. ::import_files   -> deduplicates canonical files & blocks basename collisions
+# ##### 3. ::create_links   -> across multiple *_recursive.tcl tops, constraints, and hooks.
+# ##### 4. ::import_mss_component -> prevents duplicate MSS .cxz overwrite prompts.
 # #######################################################################################
 
 rename ::source ::_source
@@ -61,7 +68,7 @@ proc ::source {args} {
     if {$currentTop ne "" && [string match "*/components/*" $fullpath]} {
         if {[info exists sharedOwner($fullpath)]} {
             if {$sharedOwner($fullpath) ne $currentTop} {
-                ::LiberoUtils::INFO_MSG "Skipping $file (already sourced by $sharedOwner($fullpath))"
+                ::LiberoUtils::INFO_MSG "Skipping component script $file (already sourced by $sharedOwner($fullpath))"
                 return
             }
         } else {
@@ -88,15 +95,32 @@ proc ::source {args} {
     }
 }
 
+if {[info commands ::import_files] ne ""} {
+    rename ::import_files ::_import_files
+    proc ::import_files {args} {
+        return [uplevel 1 [list ::LiberoUtils::DispatchFileRegistration import_files $args]]
+    }
+}
+
+if {[info commands ::create_links] ne ""} {
+    rename ::create_links ::_create_links
+    proc ::create_links {args} {
+        return [uplevel 1 [list ::LiberoUtils::DispatchFileRegistration create_links $args]]
+    }
+}
+
+if {[info commands ::import_mss_component] ne ""} {
+    rename ::import_mss_component ::_import_mss_component
+    proc ::import_mss_component {args} {
+        return [uplevel 1 [list ::LiberoUtils::DispatchMssImport $args]]
+    }
+}
+
 # #######################################################################################
 # ######################################## MAIN #########################################
 # #######################################################################################
 
-array unset ::LiberoUtils::sharedOwner
-array set ::LiberoUtils::sharedOwner {}
-set ::LiberoUtils::currentTop ""
-set ::LiberoUtils::sourcedFileStack {}
-set ::LiberoUtils::failedSourcedChain {}
+::LiberoUtils::ResetRunState
 
 set DebugThisScript 0
 set mylog "stdout"
@@ -150,10 +174,10 @@ try {
         ::LiberoUtils::INFO_MSG "Setting design root module to $TopPlusLib"
         set_root -module $TopPlusLib
 
-        # STAGE 5: CONSTRAINTS (LINK OR IMPORT) #
-        ::LiberoUtils::LogStage "Constraint Management & Derivation"
+        # STAGE 5: DECOUPLED CONSTRAINT REGISTRATION & TOOL ORGANIZATION #
+        ::LiberoUtils::LogStage "Constraint Registration, Organization & Derivation"
         ::LiberoUtils::LoadConstraints $CfgDict $constraint_path $build_dir $TopPlusLib
-        ::LiberoUtils::LoadRefKitConstraints $VariablesList $CfgDict $constraint_path
+        ::LiberoUtils::LoadRefKitConstraints $VariablesList $CfgDict $constraint_path $build_dir $TopPlusLib
         ::LiberoUtils::DeriveConstraints $CfgDict
 
         save_project

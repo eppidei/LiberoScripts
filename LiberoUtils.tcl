@@ -6,6 +6,10 @@ if {![info exists ::mylog]}           { set ::mylog "stdout" }
 namespace eval ::LiberoUtils {
 
     namespace export \
+        ResetRunState \
+        ResetFileRegistry \
+        DispatchFileRegistration \
+        DispatchMssImport \
         EnsureFolderStructure \
         DeletePartialProject \
         DefaultConfig \
@@ -37,6 +41,10 @@ namespace eval ::LiberoUtils {
         CreateNewProject \
         SourceRecursiveTcl \
         PickTopLevel \
+        CollectConstraintSpec \
+        RegisterConstraintFiles \
+        OrganizeConstraintTools \
+        OrganizeToolFilesUnique \
         LoadConstraints \
         LoadRefKitConstraints \
         DeriveConstraints \
@@ -47,8 +55,8 @@ namespace eval ::LiberoUtils {
         PullHssSubtree \
         CheckVault
 
-    variable version 2.5
-    variable MyDescription "LiberoUtils (Dict Architecture + Constraint Linking + OS Env + Tracing)"
+    variable version 2.6
+    variable MyDescription "LiberoUtils (Dict Architecture + Decoupled File Registry + Constraint Linking)"
     variable home [file dirname [file normalize [info script]]]
 
     # Shared component tracking & sourced-file stack for error tracing
@@ -57,6 +65,12 @@ namespace eval ::LiberoUtils {
     array set sharedOwner {}
     variable sourcedFileStack {}
     variable failedSourcedChain {}
+
+    # Canonical project file & basename registries (prevents Libero overwrite prompts)
+    variable registeredProjectFiles [dict create]
+    variable registeredBasenames    [dict create]
+    variable registeredMssFiles     [dict create]
+    variable deduplicatedSkipCount  0
 
     # Optional CLI override for constraints.mode ("import" | "link" | "")
     variable cliConstraintModeOverride ""
@@ -95,6 +109,373 @@ namespace eval ::LiberoUtils {
 }
 
 # ==============================================================================
+# SESSION STATE & CANONICAL FILE REGISTRATION GUARD (ANTI-OVERWRITE LAYER)
+# ==============================================================================
+
+proc ::LiberoUtils::ResetFileRegistry {} {
+    variable registeredProjectFiles
+    variable registeredBasenames
+    variable registeredMssFiles
+    variable deduplicatedSkipCount
+
+    set registeredProjectFiles [dict create]
+    set registeredBasenames    [dict create]
+    set registeredMssFiles     [dict create]
+    set deduplicatedSkipCount  0
+}
+
+proc ::LiberoUtils::ResetRunState {} {
+    variable sharedOwner
+    variable currentTop
+    variable sourcedFileStack
+    variable failedSourcedChain
+    variable cliConstraintModeOverride
+    variable currentStage
+    variable lastEnteredProc
+    variable runStartMs
+    variable stageStartMs
+    variable earlyMessages
+    variable logInitialized
+
+    array unset sharedOwner
+    array set sharedOwner {}
+    set currentTop ""
+    set sourcedFileStack {}
+    set failedSourcedChain {}
+    set cliConstraintModeOverride ""
+    set currentStage "Initialization"
+    set lastEnteredProc "MAIN"
+    set runStartMs 0
+    set stageStartMs 0
+    set earlyMessages {}
+    set logInitialized 0
+
+    ResetFileRegistry
+}
+
+proc ::LiberoUtils::GetRegistrationOwner {} {
+    variable currentTop
+    variable sourcedFileStack
+
+    if {$currentTop ne ""} {
+        if {[llength $sourcedFileStack] > 1} {
+            set leafFile [file tail [lindex $sourcedFileStack end]]
+            if {$leafFile ne $currentTop} {
+                return "$currentTop -> $leafFile"
+            }
+        }
+        return $currentTop
+    }
+
+    set internalCmds {
+        GetRegistrationOwner     ::LiberoUtils::GetRegistrationOwner
+        DispatchFileRegistration ::LiberoUtils::DispatchFileRegistration
+        DispatchMssImport        ::LiberoUtils::DispatchMssImport
+        import_files             ::import_files
+        create_links             ::create_links
+        import_mss_component     ::import_mss_component
+    }
+    set found "MAIN"
+    catch {
+        for {set lvl [expr {[info level] - 1}]} {$lvl >= 1} {incr lvl -1} {
+            set procName [lindex [info level $lvl] 0]
+            if {$procName ni $internalCmds} {
+                set found [namespace tail $procName]
+                break
+            }
+        }
+    }
+    return $found
+}
+
+proc ::LiberoUtils::CanonicalizeCandidatePath {rawFileSpec} {
+    set trimmed [string trim [string trim $rawFileSpec] "\x22"]
+    if {$trimmed eq ""} {
+        return ""
+    }
+
+    # Expand $VAR / ${VAR} / %VAR% if the literal string is not already an existing path
+    set candidate $trimmed
+    if {![file exists $candidate] && [regexp {(?:\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|%[A-Za-z_][A-Za-z0-9_]*%)} $candidate]} {
+        set candidate [ExpandEnvTokens $candidate ""]
+    }
+
+    set slashClean [string map {"\\" "/"} $candidate]
+    if {[string index $slashClean 0] eq "~"} {
+        if {[catch {file normalize $slashClean} absPath]} {
+            set absPath $slashClean
+        }
+    } elseif {[file pathtype $slashClean] eq "relative"} {
+        set absPath [file normalize [file join [pwd] $slashClean]]
+    } else {
+        set absPath [file normalize $slashClean]
+    }
+
+    return [string map {"\\" "/"} $absPath]
+}
+
+proc ::LiberoUtils::GetFileFlagBuckets {cmdName flag lowerLib} {
+    # Returns [list canonicalBucket basenameCollisionBucket]
+    # Note: In import_files, HDL files are copied into a flat build/hdl/ folder regardless
+    # of VHDL library, whereas create_links keeps them in place per library.
+    switch -exact -- $flag {
+        "-hdl_source"      -
+        "-edif"            -
+        "-verilog_netlist" -
+        "-verilog_include" {
+            set canonBucket "hdl:${lowerLib}"
+            set tailBucket  [expr {$cmdName eq "import_files" ? "hdl_import_dir" : "hdl:${lowerLib}"}]
+        }
+        "-stimulus" -
+        "-vcd"      {
+            set canonBucket "stimulus"
+            set tailBucket  "stimulus"
+        }
+        "-simulation" -
+        "-dcf"        -
+        "-crt"        {
+            set canonBucket "simulation"
+            set tailBucket  "simulation"
+        }
+        "-io_pdc" -
+        "-pdc"    -
+        "-pin"    {
+            set canonBucket "constraint:io"
+            set tailBucket  "constraint:io"
+        }
+        "-fp_pdc" {
+            set canonBucket "constraint:fp"
+            set tailBucket  "constraint:fp"
+        }
+        "-sdc"     -
+        "-net_fdc" -
+        "-ndc"     {
+            set canonBucket "constraint:base"
+            set tailBucket  "constraint:base"
+        }
+        default {
+            set canonBucket "other:${flag}"
+            set tailBucket  "other:${flag}"
+        }
+    }
+    return [list $canonBucket $tailBucket]
+}
+
+proc ::LiberoUtils::ExpandPossibleFileList {rawVal} {
+    set single [CanonicalizeCandidatePath $rawVal]
+    if {$single eq "" || [file exists $single]} {
+        return [list $single]
+    }
+    if {![catch {llength $rawVal} listLen] && $listLen > 1} {
+        set allExist 1
+        set expandedList {}
+        foreach item $rawVal {
+            set subPath [CanonicalizeCandidatePath $item]
+            if {$subPath eq "" || ![file exists $subPath]} {
+                set allExist 0
+                break
+            }
+            lappend expandedList $subPath
+        }
+        if {$allExist} {
+            return $expandedList
+        }
+    }
+    return [list $single]
+}
+
+proc ::LiberoUtils::DispatchFileRegistration {cmdName rawArgs} {
+    global DebugThisScript
+    variable registeredProjectFiles
+    variable registeredBasenames
+    variable deduplicatedSkipCount
+
+    set nativeCmd [expr {[info commands ::_${cmdName}] ne "" ? "::_${cmdName}" : "::${cmdName}"}]
+    if {[llength $rawArgs] == 0} {
+        return [uplevel 1 [list $nativeCmd]]
+    }
+
+    set isWindows [expr {[string equal -nocase $::tcl_platform(platform) "windows"]}]
+    set owner     [GetRegistrationOwner]
+
+    set knownFileFlags {
+        -hdl_source -stimulus -simulation -io_pdc -fp_pdc -sdc -net_fdc -ndc
+        -edif -verilog_netlist -vcd -dcf -pin -crt -cxf -cxz -sdr -pdc -verilog_include
+    }
+    set knownValueFlags {
+        -library -convert_EDN_to_HDL -module -from_dir -relative_path
+    }
+
+    # Pre-scan for a single trailing -library flag (e.g. 'import_files -hdl_source a.v -library work')
+    set libTokens {}
+    set nArgs [llength $rawArgs]
+    for {set idx 0} {$idx < $nArgs} {incr idx} {
+        set tok [lindex $rawArgs $idx]
+        if {$tok eq "-library" && ($idx + 1) < $nArgs} {
+            lappend libTokens [lindex $rawArgs [expr {$idx + 1}]]
+            incr idx
+        } elseif {($tok in $knownFileFlags || $tok in $knownValueFlags) && ($idx + 1) < $nArgs} {
+            incr idx
+        }
+    }
+    set currentLib [expr {[llength $libTokens] == 1 ? [string trim [lindex $libTokens 0]] : "work"}]
+    if {$currentLib eq ""} {
+        set currentLib "work"
+    }
+
+    set rebuiltArgs    {}
+    set pendingCanon   [dict create]
+    set pendingTails   [dict create]
+    set totalFileCount 0
+    set keptFileCount  0
+
+    for {set i 0} {$i < $nArgs} {incr i} {
+        set tok [lindex $rawArgs $i]
+
+        if {$tok in $knownFileFlags && ($i + 1) < $nArgs} {
+            incr i
+            set rawFileArg [lindex $rawArgs $i]
+            set candidatePaths [ExpandPossibleFileList $rawFileArg]
+            set lowerLib [string tolower $currentLib]
+            lassign [GetFileFlagBuckets $cmdName $tok $lowerLib] canonBucket tailBucket
+
+            foreach canonPath $candidatePaths {
+                if {$canonPath eq ""} {
+                    continue
+                }
+                incr totalFileCount
+
+                set normKey [expr {$isWindows ? [string tolower $canonPath] : $canonPath}]
+                set tailStr [file tail $canonPath]
+                set tailKey [expr {$isWindows ? [string tolower $tailStr] : $tailStr}]
+
+                set canonSlot "${canonBucket}|${normKey}"
+                set tailSlot  "${tailBucket}|${tailKey}"
+
+                # 1. Exact canonical source path already registered (earlier call or earlier in same call)
+                if {[dict exists $registeredProjectFiles $canonSlot] || [dict exists $pendingCanon $canonSlot]} {
+                    set prevMeta [expr {[dict exists $registeredProjectFiles $canonSlot]
+                        ? [dict get $registeredProjectFiles $canonSlot]
+                        : [dict get $pendingCanon $canonSlot]}]
+                    set prevOwner [dict get $prevMeta owner]
+                    set prevCmd   [dict get $prevMeta cmd]
+                    incr deduplicatedSkipCount
+                    if {$prevCmd ne $cmdName} {
+                        WARN_MSG "Skipping $cmdName ($tok) for '$canonPath': already registered via $prevCmd by $prevOwner"
+                    } else {
+                        INFO_MSG "Skipping duplicate $cmdName ($tok): '$canonPath' (already registered by $prevOwner)"
+                    }
+                    continue
+                }
+
+                # 2. Target basename collision from a DIFFERENT canonical source directory
+                if {[dict exists $registeredBasenames $tailSlot] || [dict exists $pendingTails $tailSlot]} {
+                    set prevTailMeta [expr {[dict exists $registeredBasenames $tailSlot]
+                        ? [dict get $registeredBasenames $tailSlot]
+                        : [dict get $pendingTails $tailSlot]}]
+                    set prevPath  [dict get $prevTailMeta path]
+                    set prevOwner [dict get $prevTailMeta owner]
+                    if {($isWindows && ![string equal -nocase $prevPath $canonPath]) || (!$isWindows && $prevPath ne $canonPath)} {
+                        error "File collision in '$tailBucket' for '$tailStr': already registered from '$prevPath' (by $prevOwner); refusing to overwrite with '$canonPath' (in $owner)."
+                    }
+                }
+
+                set meta [dict create path $canonPath cmd $cmdName flag $tok owner $owner library $currentLib]
+                dict set pendingCanon $canonSlot $meta
+                dict set pendingTails $tailSlot  $meta
+                lappend rebuiltArgs $tok $canonPath
+                incr keptFileCount
+            }
+        } elseif {$tok eq "-library" && ($i + 1) < $nArgs} {
+            incr i
+            set val [lindex $rawArgs $i]
+            if {[string trim $val] ne ""} {
+                set currentLib [string trim $val]
+            }
+            lappend rebuiltArgs $tok $val
+        } elseif {$tok in $knownValueFlags && ($i + 1) < $nArgs} {
+            incr i
+            lappend rebuiltArgs $tok [lindex $rawArgs $i]
+        } elseif {[string index $tok 0] eq "-" && ($i + 1) < $nArgs && [string index [lindex $rawArgs [expr {$i + 1}]] 0] ne "-"} {
+            incr i
+            lappend rebuiltArgs $tok [lindex $rawArgs $i]
+        } else {
+            lappend rebuiltArgs $tok
+        }
+    }
+
+    # If every file in this command was already registered, skip calling Libero completely
+    if {$totalFileCount > 0 && $keptFileCount == 0} {
+        DEBUG_MSG $DebugThisScript "All $totalFileCount file(s) in '$cmdName' (caller: $owner) already registered; native Libero call skipped."
+        return ""
+    }
+
+    DEBUG_MSG $DebugThisScript "Executing $nativeCmd $rebuiltArgs (owner: $owner)"
+    set cmdResult [uplevel 1 [list $nativeCmd {*}$rebuiltArgs]]
+
+    # Commit newly registered files only after Libero accepts the command
+    dict for {k v} $pendingCanon {
+        dict set registeredProjectFiles $k $v
+    }
+    dict for {k v} $pendingTails {
+        dict set registeredBasenames $k $v
+    }
+
+    return $cmdResult
+}
+
+proc ::LiberoUtils::DispatchMssImport {rawArgs} {
+    variable registeredMssFiles
+
+    set nativeCmd [expr {[info commands ::_import_mss_component] ne "" ? "::_import_mss_component" : "::import_mss_component"}]
+    set isWindows [expr {[string equal -nocase $::tcl_platform(platform) "windows"]}]
+    set owner     [GetRegistrationOwner]
+
+    set cxzFile ""
+    set nArgs [llength $rawArgs]
+    for {set i 0} {$i < $nArgs} {incr i} {
+        if {[lindex $rawArgs $i] eq "-file" && ($i + 1) < $nArgs} {
+            set cxzFile [CanonicalizeCandidatePath [lindex $rawArgs [expr {$i + 1}]]]
+            break
+        }
+    }
+
+    if {$cxzFile eq ""} {
+        return [uplevel 1 [list $nativeCmd {*}$rawArgs]]
+    }
+
+    set tailName [file tail $cxzFile]
+    set tailKey  [expr {$isWindows ? [string tolower $tailName] : $tailName}]
+
+    if {[dict exists $registeredMssFiles $tailKey]} {
+        set prev [dict get $registeredMssFiles $tailKey]
+        set prevPath  [dict get $prev path]
+        set prevOwner [dict get $prev owner]
+        if {($isWindows && [string equal -nocase $prevPath $cxzFile]) || (!$isWindows && $prevPath eq $cxzFile)} {
+            INFO_MSG "Skipping duplicate import_mss_component for '$cxzFile' (already imported by $prevOwner)"
+            return ""
+        } else {
+            error "MSS component collision for '$tailName': already imported from '$prevPath' (by $prevOwner); refusing to overwrite with '$cxzFile'."
+        }
+    }
+
+    set rebuilt {}
+    for {set i 0} {$i < $nArgs} {incr i} {
+        set tok [lindex $rawArgs $i]
+        if {$tok eq "-file" && ($i + 1) < $nArgs} {
+            incr i
+            lappend rebuilt -file $cxzFile
+        } else {
+            lappend rebuilt $tok
+        }
+    }
+
+    set res [uplevel 1 [list $nativeCmd {*}$rebuilt]]
+    dict set registeredMssFiles $tailKey [dict create path $cxzFile owner $owner]
+    return $res
+}
+
+# ==============================================================================
 # STRUCTURED LOGGING, PROCEDURE ENTRY TRACING & CRASH-PROOF ERROR REPORTING
 # ==============================================================================
 
@@ -127,16 +508,19 @@ proc ::LiberoUtils::GetLastProc {} {
 
 proc ::LiberoUtils::GetCallerName {} {
     set skipProcs {
-        GetCallerName   ::LiberoUtils::GetCallerName
-        WriteLogLine    ::LiberoUtils::WriteLogLine
-        EnterProc       ::LiberoUtils::EnterProc
-        DEBUG_MSG       ::LiberoUtils::DEBUG_MSG
-        INFO_MSG        ::LiberoUtils::INFO_MSG
-        WARN_MSG        ::LiberoUtils::WARN_MSG
-        ERR_MSG         ::LiberoUtils::ERR_MSG
-        LogStage        ::LiberoUtils::LogStage
-        LogErrorTrace   ::LiberoUtils::LogErrorTrace
-        FinalizeLogging ::LiberoUtils::FinalizeLogging
+        GetCallerName     ::LiberoUtils::GetCallerName
+        WriteLogLine      ::LiberoUtils::WriteLogLine
+        EnterProc         ::LiberoUtils::EnterProc
+        DEBUG_MSG         ::LiberoUtils::DEBUG_MSG
+        INFO_MSG          ::LiberoUtils::INFO_MSG
+        WARN_MSG          ::LiberoUtils::WARN_MSG
+        ERR_MSG           ::LiberoUtils::ERR_MSG
+        LogStage          ::LiberoUtils::LogStage
+        LogErrorTrace     ::LiberoUtils::LogErrorTrace
+        FinalizeLogging   ::LiberoUtils::FinalizeLogging
+        import_files      ::import_files
+        create_links      ::create_links
+        import_mss_component ::import_mss_component
     }
     set found "MAIN"
     catch {
@@ -259,7 +643,6 @@ proc ::LiberoUtils::InitLogging {iCfgDict} {
 
     EnterProc
 
-    # Reset per-run CLI constraints_mode override at the start of each script run
     set cliConstraintModeOverride ""
 
     set nowMs [SafeMillis]
@@ -327,6 +710,8 @@ proc ::LiberoUtils::FinalizeLogging {} {
     variable currentStage
     variable stageStartMs
     variable runStartMs
+    variable registeredProjectFiles
+    variable deduplicatedSkipCount
 
     EnterProc
 
@@ -337,6 +722,7 @@ proc ::LiberoUtils::FinalizeLogging {} {
         DEBUG_MSG $dbg "Completed stage '$currentStage' in ${stageSec}s"
     }
     set totalSec [format "%.2f" [expr {($nowMs - $runStartMs) / 1000.0}]]
+    INFO_MSG "File registry summary: [dict size $registeredProjectFiles] unique file(s) registered, $deduplicatedSkipCount duplicate load(s) prevented."
     set currentStage "Completed"
     WriteLogLine "STAGE" "Build Flow Completed Successfully (Total Elapsed: ${totalSec}s)"
 }
@@ -629,12 +1015,10 @@ proc ::LiberoUtils::MergeWithSchema {schemaDict userDict {prefixPath {}}} {
         }
         set curPath [concat $prefixPath [list $k]]
 
-        # Gracefully deprecate legacy 'testbench' section without breaking existing BuildCfg files
         if {$curPath eq {testbench}} {
             WARN_MSG "BuildCfg section 'testbench' is deprecated and ignored (manage testbenches as alternative *_recursive.tcl top levels)."
             continue
         }
-        # Support 'constraints.source_mode' as a friendly alias for 'constraints.mode'
         if {$curPath eq {constraints source_mode}} {
             if {[string trim $v] ne ""} {
                 dict set merged mode $v
@@ -715,7 +1099,6 @@ proc ::LiberoUtils::LoadConfiguration {cfg_file {src_dir "../src"}} {
         set mylog [file normalize $logVal]
     }
 
-    # Validate mandatory project.name & constraints.mode
     set prjName [string trim [CfgGet $cfg {project name} ""]]
     if {$prjName eq ""} {
         error "BuildCfg error: 'project.name' must not be empty (in $cfg_path)."
@@ -723,14 +1106,12 @@ proc ::LiberoUtils::LoadConfiguration {cfg_file {src_dir "../src"}} {
 
     dict set cfg constraints mode [ValidateConstraintMode [CfgGet $cfg {constraints mode} "import"] "constraints.mode"]
 
-    # Validate timing constraint entries
     foreach entry [CfgGet $cfg {constraints timing} {}] {
         if {[catch {dict size $entry}] || ![dict exists $entry file]} {
             error "BuildCfg error: Each entry in 'constraints.timing' must be a dict with 'file' and 'tools' keys, e.g. {file \"clk.sdc\" tools {S P V}}"
         }
     }
 
-    # Validate environment.vars entries
     set rawEnvVars [CfgGet $cfg {environment vars} {}]
     if {![info complete $rawEnvVars] || [catch {llength $rawEnvVars}]} {
         error "BuildCfg error: 'environment.vars' is not a valid Tcl list in $cfg_path."
@@ -1113,8 +1494,6 @@ proc ::LiberoUtils::ApplyEnvironmentVars {iCfgDict iAnchorDir} {
 proc ::LiberoUtils::EnsureFolderStructure {iResourceDir} {
     EnterProc $iResourceDir
 
-    # Note: src/softconsole/hss is intentionally omitted so 'git subtree add' in PullHssSubtree succeeds.
-    # Legacy simulation/stimulus folders are omitted (testbenches are managed as *_recursive.tcl top levels).
     set subDirs {
         ""
         components
@@ -1508,6 +1887,9 @@ proc ::LiberoUtils::ResolveDeviceParam {paramsDict cfgDict paramKey cfgKey fallb
 proc ::LiberoUtils::CreateNewProject {iParamsDict iPRJPATH iCfgDict} {
     EnterProc $iPRJPATH
 
+    # Fresh Libero project -> reset canonical file and component registries cleanly
+    ResetFileRegistry
+
     set paramsDict $iParamsDict
 
     set familyId  [ResolveDeviceParam $paramsDict $iCfgDict family      family     "PolarFire" "FAMILY_ID"]
@@ -1529,9 +1911,14 @@ proc ::LiberoUtils::CreateNewProject {iParamsDict iPRJPATH iCfgDict} {
         WARN_MSG "Build directory already exists ($iPRJPATH); closing any open project and cleaning previous build..."
         if {[catch {close_project} err]} {
             INFO_MSG "No project currently open in Libero; deleting previous build directory."
-            after 3000 ms
+        } else {
+            after 500
         }
-        file delete -force $iPRJPATH
+        if {[catch {file delete -force $iPRJPATH} delErr]} {
+            WARN_MSG "Build directory briefly locked ($delErr); retrying delete after 2s..."
+            after 2000
+            file delete -force $iPRJPATH
+        }
     }
 
     set prjName    [CfgGet $iCfgDict {project name}]
@@ -1580,8 +1967,10 @@ proc ::LiberoUtils::CreateNewProject {iParamsDict iPRJPATH iCfgDict} {
 proc ::LiberoUtils::SourceRecursiveTcl {iMainScriptFolder iSrcFilesFolder} {
     global DebugThisScript
     variable currentTop
+    variable deduplicatedSkipCount
     EnterProc $iSrcFilesFolder
 
+    set skipsBefore $deduplicatedSkipCount
     set topLevelList {}
     cd $iSrcFilesFolder
     try {
@@ -1604,7 +1993,9 @@ proc ::LiberoUtils::SourceRecursiveTcl {iMainScriptFolder iSrcFilesFolder} {
         if {[llength $topLevelList] == 0} {
             error "No *_recursive.tcl script found in $iSrcFilesFolder (files present: $tclList)"
         }
-        INFO_MSG "Available top-level modules ([llength $topLevelList]): $topLevelList"
+
+        set skipsDuringTops [expr {$deduplicatedSkipCount - $skipsBefore}]
+        INFO_MSG "Available top-level modules ([llength $topLevelList]): $topLevelList (shared file duplicates skipped: $skipsDuringTops)"
     } finally {
         set currentTop ""
         cd $iMainScriptFolder
@@ -1619,7 +2010,6 @@ proc ::LiberoUtils::PickTopLevel {iCfgDict iTopList {iParamsDict {}}} {
     set cliTop [expr {[dict exists $iParamsDict top] ? [string trim [dict get $iParamsDict top]] : ""}]
     set cfgTop [string trim [CfgGet $iCfgDict {project top_level} ""]]
 
-    # Single *_recursive.tcl case: use it directly unless an explicit CLI top:<Name> conflicts
     if {[llength $iTopList] == 1} {
         set onlyTop [lindex $iTopList 0]
         if {$cliTop ne "" && $cliTop ne $onlyTop} {
@@ -1628,7 +2018,6 @@ proc ::LiberoUtils::PickTopLevel {iCfgDict iTopList {iParamsDict {}}} {
         return $onlyTop
     }
 
-    # Multiple *_recursive.tcl tops (e.g. synthesis top + alternative testbench tops)
     if {$cliTop ne ""} {
         set desiredTop $cliTop
         set topSource "CLI argument 'top:$cliTop'"
@@ -1648,7 +2037,10 @@ proc ::LiberoUtils::PickTopLevel {iCfgDict iTopList {iParamsDict {}}} {
 }
 
 # ==============================================================================
-# CONSTRAINTS MANAGEMENT (LINK OR IMPORT FOR SDC, IO_PDC, FP_PDC, FDC, NDC)
+# DECOUPLED CONSTRAINTS PIPELINE:
+#   1. CollectConstraintSpec   -> parse, resolve & deduplicate BuildCfg entries
+#   2. RegisterConstraintFiles -> link or import each unique file once
+#   3. OrganizeConstraintTools -> associate deduplicated file sets per tool
 # ==============================================================================
 
 proc ::LiberoUtils::CollectListConstraints {iCfgDict subKey label} {
@@ -1665,7 +2057,7 @@ proc ::LiberoUtils::CollectListConstraints {iCfgDict subKey label} {
     if {[llength $result] == 0} {
         INFO_MSG "No $label constraints specified (constraints.$subKey is empty)"
     } else {
-        INFO_MSG "Configured [llength $result] $label constraint file(s): $result"
+        INFO_MSG "Configured [llength $result] $label constraint entry(ies): $result"
     }
     return $result
 }
@@ -1704,19 +2096,16 @@ proc ::LiberoUtils::CollectSDCConstraints {iCfgDict} {
 }
 
 proc ::LiberoUtils::ResolveConstraintOrgPath {constraintMode buildDir buildSubDirs srcAbsPath} {
-    # In 'link' mode, organize_tool_files requires the full path to the linked source file in src/
     if {$constraintMode eq "link"} {
         return $srcAbsPath
     }
 
-    # In 'import' mode, Libero copies the file into build/constraint/...
     set tailName [file tail $srcAbsPath]
     set expected [string map {"\\" "/"} [file normalize [file join $buildDir constraint {*}$buildSubDirs $tailName]]]
     if {[file exists $expected]} {
         return $expected
     }
 
-    # Fallback search inside build/constraint in case Libero places -net_fdc / -ndc in a subfolder
     set foundList [RGlob [list [file join $buildDir constraint]] [list $tailName]]
     if {[llength $foundList] > 0} {
         return [string map {"\\" "/"} [file normalize [lindex $foundList 0]]]
@@ -1725,119 +2114,181 @@ proc ::LiberoUtils::ResolveConstraintOrgPath {constraintMode buildDir buildSubDi
     return $expected
 }
 
-proc ::LiberoUtils::LoadConstraints {iCfgDict iConstraintPath iBuildDir iTopLib} {
+proc ::LiberoUtils::CollectConstraintSpec {iCfgDict iConstraintPath} {
+    EnterProc $iConstraintPath
+
+    set isWindows [expr {[string equal -nocase $::tcl_platform(platform) "windows"]}]
+
+    set pdcList [CollectListConstraints $iCfgDict io        "IOCON"]
+    lassign [CollectSDCConstraints $iCfgDict] sdcSynList sdcParList sdcTimList
+    set fpcList [CollectListConstraints $iCfgDict floorplan "FPCON"]
+    set fdcList [CollectListConstraints $iCfgDict fdc       "FDC (Synplify Netlist)"]
+    set ndcList [CollectListConstraints $iCfgDict ndc       "NDC (Compile Point)"]
+
+    set regRecords {}
+    set seenReg    [dict create]
+    set resolvedCache [dict create]
+
+    # Helper lambda to resolve once and append unique registration records
+    set registerCandidate {
+        {rawName baseDir cfgLabel cliFlag buildSubDirs} {
+            upvar 1 isWindows isWindows regRecords regRecords seenReg seenReg resolvedCache resolvedCache
+            set cacheKey [list $cfgLabel $rawName]
+            if {[dict exists $resolvedCache $cacheKey]} {
+                set absPath [dict get $resolvedCache $cacheKey]
+            } else {
+                set absPath [::LiberoUtils::ResolveSourceFilePath $rawName $baseDir $cfgLabel]
+                dict set resolvedCache $cacheKey $absPath
+            }
+            set normKey [expr {$isWindows ? [string tolower $absPath] : $absPath}]
+            set regKey  "${cliFlag}|${normKey}"
+            if {![dict exists $seenReg $regKey]} {
+                dict set seenReg $regKey 1
+                lappend regRecords [dict create flag $cliFlag src $absPath subdir $buildSubDirs]
+            } elseif {$cfgLabel ne "constraints.timing"} {
+                ::LiberoUtils::WARN_MSG "Duplicate constraint entry '$rawName' in $cfgLabel ignored (preserving first entry)."
+            }
+            return $absPath
+        }
+    }
+
+    set parEntries {}
+    set synEntries {}
+    set verEntries {}
+
+    foreach fname $pdcList {
+        set abs [apply $registerCandidate $fname $iConstraintPath "constraints.io" "-io_pdc" {io}]
+        lappend parEntries [dict create src $abs subdir {io}]
+    }
+
+    foreach fname $sdcSynList {
+        set abs [apply $registerCandidate $fname $iConstraintPath "constraints.timing" "-sdc" {}]
+        lappend synEntries [dict create src $abs subdir {}]
+    }
+    foreach fname $sdcParList {
+        set abs [apply $registerCandidate $fname $iConstraintPath "constraints.timing" "-sdc" {}]
+        lappend parEntries [dict create src $abs subdir {}]
+    }
+    foreach fname $sdcTimList {
+        set abs [apply $registerCandidate $fname $iConstraintPath "constraints.timing" "-sdc" {}]
+        lappend verEntries [dict create src $abs subdir {}]
+    }
+
+    foreach fname $fpcList {
+        set abs [apply $registerCandidate $fname $iConstraintPath "constraints.floorplan" "-fp_pdc" {fp}]
+        lappend parEntries [dict create src $abs subdir {fp}]
+    }
+
+    foreach fname $fdcList {
+        set abs [apply $registerCandidate $fname $iConstraintPath "constraints.fdc" "-net_fdc" {}]
+        lappend synEntries [dict create src $abs subdir {}]
+    }
+
+    foreach fname $ndcList {
+        set abs [apply $registerCandidate $fname $iConstraintPath "constraints.ndc" "-ndc" {}]
+        lappend synEntries [dict create src $abs subdir {}]
+    }
+
+    # Preserve traditional PLACEROUTE ordering: SDC -> IO_PDC -> FP_PDC
+    set orderedPar {}
+    foreach item $parEntries { if {[dict get $item subdir] eq {}}   { lappend orderedPar $item } }
+    foreach item $parEntries { if {[dict get $item subdir] eq {io}} { lappend orderedPar $item } }
+    foreach item $parEntries { if {[dict get $item subdir] eq {fp}} { lappend orderedPar $item } }
+
+    return [dict create \
+        files $regRecords \
+        tools [dict create \
+            PLACEROUTE   $orderedPar \
+            SYNTHESIZE   $synEntries \
+            VERIFYTIMING $verEntries \
+        ] \
+    ]
+}
+
+proc ::LiberoUtils::RegisterConstraintFiles {iSpecDict iConstraintMode} {
     global DebugThisScript
-    set mode [GetConstraintMode $iCfgDict]
-    EnterProc "$iTopLib (constraints.mode=$mode)"
+    EnterProc "mode=$iConstraintMode"
 
-    set pdc_par_filelist [CollectListConstraints $iCfgDict io        "IOCON"]
-    lassign [CollectSDCConstraints $iCfgDict] sdc_syn_filelist sdc_par_filelist sdc_tim_filelist
-    set fpc_par_filelist [CollectListConstraints $iCfgDict floorplan "FPCON"]
-    set fdc_syn_filelist [CollectListConstraints $iCfgDict fdc       "FDC (Synplify Netlist)"]
-    set ndc_syn_filelist [CollectListConstraints $iCfgDict ndc       "NDC (Compile Point)"]
+    set regRecords [CfgGet $iSpecDict {files} {}]
+    if {[llength $regRecords] == 0} {
+        INFO_MSG "No constraint files to register."
+        return
+    }
 
-    # Resolve & verify all constraint source paths once (supports $ENV_VAR tokens and subpaths)
-    set resolvedMap [dict create]
     set cmdArgs {}
-
-    foreach fname $pdc_par_filelist {
-        set fpath [ResolveSourceFilePath $fname $iConstraintPath "constraints.io"]
-        dict set resolvedMap [list io $fname] $fpath
-        lappend cmdArgs -io_pdc $fpath
+    foreach rec $regRecords {
+        lappend cmdArgs [dict get $rec flag] [dict get $rec src]
     }
 
-    set seenSdc [dict create]
-    foreach fname [concat $sdc_syn_filelist $sdc_par_filelist $sdc_tim_filelist] {
-        if {![dict exists $seenSdc $fname]} {
-            dict set seenSdc $fname 1
-            set fpath [ResolveSourceFilePath $fname $iConstraintPath "constraints.timing"]
-            dict set resolvedMap [list sdc $fname] $fpath
-            lappend cmdArgs -sdc $fpath
-        }
-    }
-
-    foreach fname $fpc_par_filelist {
-        set fpath [ResolveSourceFilePath $fname $iConstraintPath "constraints.floorplan"]
-        dict set resolvedMap [list fp $fname] $fpath
-        lappend cmdArgs -fp_pdc $fpath
-    }
-
-    foreach fname $fdc_syn_filelist {
-        set fpath [ResolveSourceFilePath $fname $iConstraintPath "constraints.fdc"]
-        dict set resolvedMap [list fdc $fname] $fpath
-        lappend cmdArgs -net_fdc $fpath
-    }
-
-    foreach fname $ndc_syn_filelist {
-        set fpath [ResolveSourceFilePath $fname $iConstraintPath "constraints.ndc"]
-        dict set resolvedMap [list ndc $fname] $fpath
-        lappend cmdArgs -ndc $fpath
-    }
-
-    # Execute create_links or import_files on constraint files only
-    if {[llength $cmdArgs] > 0} {
-        if {$mode eq "link"} {
-            INFO_MSG "Linking constraint files from source tree (create_links)"
-            DEBUG_MSG $DebugThisScript "create_links -convert_EDN_to_HDL 0 $cmdArgs"
-            create_links -convert_EDN_to_HDL 0 {*}$cmdArgs
-        } else {
-            INFO_MSG "Importing constraint files into build directory (import_files)"
-            DEBUG_MSG $DebugThisScript "import_files -convert_EDN_to_HDL 0 $cmdArgs"
-            import_files -convert_EDN_to_HDL 0 {*}$cmdArgs
-        }
-    }
-
-    # Organize PLACEROUTE constraints (SDC + IO_PDC + FP_PDC)
-    set parArgs {}
-    foreach fname $sdc_par_filelist {
-        set srcAbs [dict get $resolvedMap [list sdc $fname]]
-        lappend parArgs -file [ResolveConstraintOrgPath $mode $iBuildDir {} $srcAbs]
-    }
-    foreach fname $pdc_par_filelist {
-        set srcAbs [dict get $resolvedMap [list io $fname]]
-        lappend parArgs -file [ResolveConstraintOrgPath $mode $iBuildDir {io} $srcAbs]
-    }
-    foreach fname $fpc_par_filelist {
-        set srcAbs [dict get $resolvedMap [list fp $fname]]
-        lappend parArgs -file [ResolveConstraintOrgPath $mode $iBuildDir {fp} $srcAbs]
-    }
-    if {[llength $parArgs] > 0} {
-        DEBUG_MSG $DebugThisScript "organize_tool_files PLACEROUTE: $parArgs"
-        organize_tool_files -tool {PLACEROUTE} {*}$parArgs -module $iTopLib -input_type {constraint}
-    }
-
-    # Organize SYNTHESIZE constraints (SDC + FDC + NDC)
-    set synArgs {}
-    foreach fname $sdc_syn_filelist {
-        set srcAbs [dict get $resolvedMap [list sdc $fname]]
-        lappend synArgs -file [ResolveConstraintOrgPath $mode $iBuildDir {} $srcAbs]
-    }
-    foreach fname $fdc_syn_filelist {
-        set srcAbs [dict get $resolvedMap [list fdc $fname]]
-        lappend synArgs -file [ResolveConstraintOrgPath $mode $iBuildDir {} $srcAbs]
-    }
-    foreach fname $ndc_syn_filelist {
-        set srcAbs [dict get $resolvedMap [list ndc $fname]]
-        lappend synArgs -file [ResolveConstraintOrgPath $mode $iBuildDir {} $srcAbs]
-    }
-    if {[llength $synArgs] > 0} {
-        DEBUG_MSG $DebugThisScript "organize_tool_files SYNTHESIZE: $synArgs"
-        organize_tool_files -tool {SYNTHESIZE} {*}$synArgs -module $iTopLib -input_type {constraint}
-    }
-
-    # Organize VERIFYTIMING constraints (SDC)
-    set verArgs {}
-    foreach fname $sdc_tim_filelist {
-        set srcAbs [dict get $resolvedMap [list sdc $fname]]
-        lappend verArgs -file [ResolveConstraintOrgPath $mode $iBuildDir {} $srcAbs]
-    }
-    if {[llength $verArgs] > 0} {
-        DEBUG_MSG $DebugThisScript "organize_tool_files VERIFYTIMING: $verArgs"
-        organize_tool_files -tool {VERIFYTIMING} {*}$verArgs -module $iTopLib -input_type {constraint}
+    if {$iConstraintMode eq "link"} {
+        INFO_MSG "Linking [llength $regRecords] unique constraint file(s) from source tree (create_links)"
+        DEBUG_MSG $DebugThisScript "create_links -convert_EDN_to_HDL 0 $cmdArgs"
+        create_links -convert_EDN_to_HDL 0 {*}$cmdArgs
+    } else {
+        INFO_MSG "Importing [llength $regRecords] unique constraint file(s) into build directory (import_files)"
+        DEBUG_MSG $DebugThisScript "import_files -convert_EDN_to_HDL 0 $cmdArgs"
+        import_files -convert_EDN_to_HDL 0 {*}$cmdArgs
     }
 }
 
-proc ::LiberoUtils::LoadRefKitConstraints {iVariables {iCfgDict {}} {iConstraintPath ""}} {
+proc ::LiberoUtils::OrganizeToolFilesUnique {iToolName iFilePaths iTopLib {iInputType "constraint"}} {
+    global DebugThisScript
+    EnterProc "$iToolName ([llength $iFilePaths] candidate file(s))"
+
+    if {[llength $iFilePaths] == 0} {
+        return
+    }
+
+    set isWindows [expr {[string equal -nocase $::tcl_platform(platform) "windows"]}]
+    set seenPaths [dict create]
+    set fileArgs  {}
+
+    foreach fpath $iFilePaths {
+        set norm [string map {"\\" "/"} [file normalize $fpath]]
+        set key  [expr {$isWindows ? [string tolower $norm] : $norm}]
+        if {![dict exists $seenPaths $key]} {
+            dict set seenPaths $key 1
+            lappend fileArgs -file $norm
+        } else {
+            DEBUG_MSG $DebugThisScript "Deduplicated repeated -file '$norm' in organize_tool_files ($iToolName)"
+        }
+    }
+
+    if {[llength $fileArgs] > 0} {
+        DEBUG_MSG $DebugThisScript "organize_tool_files -tool {$iToolName} $fileArgs -module $iTopLib -input_type {$iInputType}"
+        organize_tool_files -tool $iToolName {*}$fileArgs -module $iTopLib -input_type $iInputType
+    }
+}
+
+proc ::LiberoUtils::OrganizeConstraintTools {iSpecDict iConstraintMode iBuildDir iTopLib} {
+    EnterProc "$iTopLib (mode=$iConstraintMode)"
+
+    set toolsDict [CfgGet $iSpecDict {tools} {}]
+    foreach toolName {PLACEROUTE SYNTHESIZE VERIFYTIMING} {
+        set toolEntries [CfgGet $toolsDict [list $toolName] {}]
+        if {[llength $toolEntries] == 0} {
+            continue
+        }
+        set resolvedList {}
+        foreach item $toolEntries {
+            set srcAbs [dict get $item src]
+            set subDir [dict get $item subdir]
+            lappend resolvedList [ResolveConstraintOrgPath $iConstraintMode $iBuildDir $subDir $srcAbs]
+        }
+        OrganizeToolFilesUnique $toolName $resolvedList $iTopLib "constraint"
+    }
+}
+
+proc ::LiberoUtils::LoadConstraints {iCfgDict iConstraintPath iBuildDir iTopLib} {
+    set mode [GetConstraintMode $iCfgDict]
+    EnterProc "$iTopLib (constraints.mode=$mode)"
+
+    set specDict [CollectConstraintSpec $iCfgDict $iConstraintPath]
+    RegisterConstraintFiles $specDict $mode
+    OrganizeConstraintTools $specDict $mode $iBuildDir $iTopLib
+}
+
+proc ::LiberoUtils::LoadRefKitConstraints {iVariables {iCfgDict {}} {iConstraintPath ""} {iBuildDir ""} {iTopLib ""}} {
     set mode [expr {[dict size $iCfgDict] > 0 ? [GetConstraintMode $iCfgDict] : "import"}]
     EnterProc "$iVariables (constraints.mode=$mode)"
 
@@ -1847,10 +2298,10 @@ proc ::LiberoUtils::LoadRefKitConstraints {iVariables {iCfgDict {}} {iConstraint
             set refPinFile [string map {"\\" "/"} [file normalize [file join $iConstraintPath $refPinFile]]]
         }
         if {$mode eq "link"} {
-            INFO_MSG "Linking reference SPLASHKIT pinout constraint ($refPinFile)"
+            INFO_MSG "Ensuring reference SPLASHKIT pinout constraint is linked ($refPinFile)"
             create_links -convert_EDN_to_HDL 0 -io_pdc $refPinFile
         } else {
-            INFO_MSG "Importing reference SPLASHKIT pinout constraint ($refPinFile)"
+            INFO_MSG "Ensuring reference SPLASHKIT pinout constraint is imported ($refPinFile)"
             import_files -convert_EDN_to_HDL 0 -io_pdc $refPinFile
         }
     }
