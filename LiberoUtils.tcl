@@ -8,6 +8,7 @@ namespace eval ::LiberoUtils {
     namespace export \
         ResetRunState \
         ResetFileRegistry \
+        InvokeNativeLiberoCmd \
         DispatchFileRegistration \
         DispatchMssImport \
         EnsureFolderStructure \
@@ -51,6 +52,7 @@ namespace eval ::LiberoUtils {
         SourceScript \
         ConfigTool \
         RunTool \
+		ResolveMssConfiguratorExe \
         ImportMss \
         PullHssSubtree \
         CheckVault
@@ -284,15 +286,38 @@ proc ::LiberoUtils::ExpandPossibleFileList {rawVal} {
     return [list $single]
 }
 
+proc ::LiberoUtils::InvokeNativeLiberoCmd {cmdName argList} {
+    set origSlot "::_libero_orig_${cmdName}"
+    set wrapTemp "::_libero_wrap_${cmdName}"
+
+    if {[info commands $origSlot] eq ""} {
+        return [namespace eval :: [list $cmdName {*}$argList]]
+    }
+
+    # Temporarily restore native C++ command to ::<cmdName> so Libero's C++
+    # command dispatcher receives the exact unadorned command name in argv[0].
+    rename ::${cmdName} $wrapTemp
+    rename $origSlot ::${cmdName}
+    try {
+        return [namespace eval :: [list $cmdName {*}$argList]]
+    } finally {
+        if {[info commands ::${cmdName}] ne "" && [info commands $origSlot] eq ""} {
+            rename ::${cmdName} $origSlot
+        }
+        if {[info commands $wrapTemp] ne "" && [info commands ::${cmdName}] eq ""} {
+            rename $wrapTemp ::${cmdName}
+        }
+    }
+}
+
 proc ::LiberoUtils::DispatchFileRegistration {cmdName rawArgs} {
     global DebugThisScript
     variable registeredProjectFiles
     variable registeredBasenames
     variable deduplicatedSkipCount
 
-    set nativeCmd [expr {[info commands ::_${cmdName}] ne "" ? "::_${cmdName}" : "::${cmdName}"}]
     if {[llength $rawArgs] == 0} {
-        return [uplevel 1 [list $nativeCmd]]
+        return [InvokeNativeLiberoCmd $cmdName {}]
     }
 
     set isWindows [expr {[string equal -nocase $::tcl_platform(platform) "windows"]}]
@@ -306,7 +331,6 @@ proc ::LiberoUtils::DispatchFileRegistration {cmdName rawArgs} {
         -library -convert_EDN_to_HDL -module -from_dir -relative_path
     }
 
-    # Pre-scan for a single trailing -library flag (e.g. 'import_files -hdl_source a.v -library work')
     set libTokens {}
     set nArgs [llength $rawArgs]
     for {set idx 0} {$idx < $nArgs} {incr idx} {
@@ -352,7 +376,6 @@ proc ::LiberoUtils::DispatchFileRegistration {cmdName rawArgs} {
                 set canonSlot "${canonBucket}|${normKey}"
                 set tailSlot  "${tailBucket}|${tailKey}"
 
-                # 1. Exact canonical source path already registered (earlier call or earlier in same call)
                 if {[dict exists $registeredProjectFiles $canonSlot] || [dict exists $pendingCanon $canonSlot]} {
                     set prevMeta [expr {[dict exists $registeredProjectFiles $canonSlot]
                         ? [dict get $registeredProjectFiles $canonSlot]
@@ -368,7 +391,6 @@ proc ::LiberoUtils::DispatchFileRegistration {cmdName rawArgs} {
                     continue
                 }
 
-                # 2. Target basename collision from a DIFFERENT canonical source directory
                 if {[dict exists $registeredBasenames $tailSlot] || [dict exists $pendingTails $tailSlot]} {
                     set prevTailMeta [expr {[dict exists $registeredBasenames $tailSlot]
                         ? [dict get $registeredBasenames $tailSlot]
@@ -404,16 +426,14 @@ proc ::LiberoUtils::DispatchFileRegistration {cmdName rawArgs} {
         }
     }
 
-    # If every file in this command was already registered, skip calling Libero completely
     if {$totalFileCount > 0 && $keptFileCount == 0} {
         DEBUG_MSG $DebugThisScript "All $totalFileCount file(s) in '$cmdName' (caller: $owner) already registered; native Libero call skipped."
         return ""
     }
 
-    DEBUG_MSG $DebugThisScript "Executing $nativeCmd $rebuiltArgs (owner: $owner)"
-    set cmdResult [uplevel 1 [list $nativeCmd {*}$rebuiltArgs]]
+    DEBUG_MSG $DebugThisScript "Executing native $cmdName $rebuiltArgs (owner: $owner)"
+    set cmdResult [InvokeNativeLiberoCmd $cmdName $rebuiltArgs]
 
-    # Commit newly registered files only after Libero accepts the command
     dict for {k v} $pendingCanon {
         dict set registeredProjectFiles $k $v
     }
@@ -427,7 +447,6 @@ proc ::LiberoUtils::DispatchFileRegistration {cmdName rawArgs} {
 proc ::LiberoUtils::DispatchMssImport {rawArgs} {
     variable registeredMssFiles
 
-    set nativeCmd [expr {[info commands ::_import_mss_component] ne "" ? "::_import_mss_component" : "::import_mss_component"}]
     set isWindows [expr {[string equal -nocase $::tcl_platform(platform) "windows"]}]
     set owner     [GetRegistrationOwner]
 
@@ -441,7 +460,7 @@ proc ::LiberoUtils::DispatchMssImport {rawArgs} {
     }
 
     if {$cxzFile eq ""} {
-        return [uplevel 1 [list $nativeCmd {*}$rawArgs]]
+        return [InvokeNativeLiberoCmd import_mss_component $rawArgs]
     }
 
     set tailName [file tail $cxzFile]
@@ -470,7 +489,7 @@ proc ::LiberoUtils::DispatchMssImport {rawArgs} {
         }
     }
 
-    set res [uplevel 1 [list $nativeCmd {*}$rebuilt]]
+    set res [InvokeNativeLiberoCmd import_mss_component $rebuilt]
     dict set registeredMssFiles $tailKey [dict create path $cxzFile owner $owner]
     return $res
 }
@@ -2452,6 +2471,25 @@ proc ::LiberoUtils::SourceScript {iCfgDict iHookKey iResourceFolder} {
 # SOC (MSS & HSS SUBTREE)
 # ==============================================================================
 
+proc ::LiberoUtils::ResolveMssConfiguratorExe {iMssCfgExe} {
+    set dirName [file dirname $iMssCfgExe]
+    set candidates [list \
+        $iMssCfgExe \
+        "${iMssCfgExe}.exe" \
+        [file join $dirName pfsoc_mss] \
+        [file join $dirName pfsoc_mss.exe] \
+        [file join [file dirname $dirName] bin64 pfsoc_mss] \
+        [file join [file dirname $dirName] bin64 pfsoc_mss.exe] \
+    ]
+    foreach cand $candidates {
+        set norm [file normalize $cand]
+        if {[file isfile $norm]} {
+            return $norm
+        }
+    }
+    error "PolarFire SoC MSS Configurator executable not found (checked '$iMssCfgExe' and pfsoc_mss in '$dirName')."
+}
+
 proc ::LiberoUtils::ImportMss {iCfgDict iResourceDir iMssCfgExe} {
     global DebugThisScript
     EnterProc
@@ -2461,26 +2499,45 @@ proc ::LiberoUtils::ImportMss {iCfgDict iResourceDir iMssCfgExe} {
         return
     }
 
-    set mssResDir [file join $iResourceDir MSS]
-    set mssFiles  [glob -nocomplain -dir $mssResDir *]
-    if {[llength $mssFiles] == 0} {
-        error "soc.mss_cfg is set to '$mssName', but MSS folder ($mssResDir) is empty."
-    }
-
-    set normExe [file normalize $iMssCfgExe]
-    set cfgFile [file join $mssResDir "${mssName}.cfg"]
-    set cxzFile [file join $mssResDir "${mssName}.cxz"]
+    set mssResDir [file normalize [file join $iResourceDir MSS]]
+    set cfgFile   [file normalize [file join $mssResDir "${mssName}.cfg"]]
+    set cxzFile   [string map {"\\" "/"} [file normalize [file join $mssResDir "${mssName}.cxz"]]]
 
     if {![file exists $cfgFile]} {
         error "MSS configuration file not found: $cfgFile (configured in soc.mss_cfg)"
     }
 
-    INFO_MSG "Generating MSS component from $cfgFile"
+    set normExe [ResolveMssConfiguratorExe $iMssCfgExe]
+
+    INFO_MSG "Generating MSS component from $cfgFile using $normExe"
     DEBUG_MSG $DebugThisScript "exec $normExe -GENERATE -CONFIGURATION_FILE:$cfgFile -OUTPUT_DIR:$mssResDir"
-    exec $normExe -GENERATE -CONFIGURATION_FILE:$cfgFile -OUTPUT_DIR:$mssResDir
+    if {[catch {exec $normExe -GENERATE -CONFIGURATION_FILE:$cfgFile -OUTPUT_DIR:$mssResDir} genOut genOpts]} {
+        error "pfsoc_mss generation failed for '$cfgFile': $genOut"
+    }
+
+    # Verify generated .cxz (pfsoc_mss names the .cxz after the internal component_name inside .cfg)
+    if {![file exists $cxzFile]} {
+        set foundCxz [glob -nocomplain -dir $mssResDir *.cxz]
+        if {[llength $foundCxz] == 1} {
+            set cxzFile [string map {"\\" "/"} [file normalize [lindex $foundCxz 0]]]
+            WARN_MSG "'${mssName}.cfg' generated '[file tail $cxzFile]' instead of '${mssName}.cxz'; importing '$cxzFile'."
+        } else {
+            error "Expected MSS archive '$cxzFile' was not produced by pfsoc_mss (found in $mssResDir: $foundCxz)."
+        }
+    }
 
     INFO_MSG "Importing generated MSS component: $cxzFile"
-    import_mss_component -file $cxzFile
+    try {
+        import_mss_component -file $cxzFile
+    } on error {errMsg errOpts} {
+        if {[string trim $errMsg] eq ""} {
+            set fam [CfgGet $iCfgDict {device family} "PolarFire"]
+            set die [CfgGet $iCfgDict {device die} ""]
+            set pkg [CfgGet $iCfgDict {device package} ""]
+            error "Libero C++ import_mss_component rejected '$cxzFile' (check the Libero GUI Log Window line right above this trace; verify project family='$fam', die='$die', package='$pkg' match the PolarFireSoC target inside '[file tail $cfgFile]')."
+        }
+        return -options $errOpts $errMsg
+    }
 }
 
 proc ::LiberoUtils::WaitForGitFile {iFile iIterations} {

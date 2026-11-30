@@ -3,12 +3,27 @@
 # To change Error, Warning, Info color Preferences->Log Window
 
 # Restore native Tcl/Libero commands first if re-running inside the same Libero GUI session
-foreach _wrappedCmd {source import_files create_links import_mss_component} {
-    if {[info commands ::_${_wrappedCmd}] ne ""} {
+if {[info commands ::_source] ne ""} {
+    if {[info commands ::source] ne ""} {
+        rename ::source ""
+    }
+    rename ::_source ::source
+}
+foreach _wrappedCmd {import_files create_links import_mss_component} {
+    if {[info commands ::_libero_orig_${_wrappedCmd}] ne ""} {
+        if {[info commands ::${_wrappedCmd}] ne ""} {
+            rename ::${_wrappedCmd} ""
+        }
+        rename ::_libero_orig_${_wrappedCmd} ::${_wrappedCmd}
+    } elseif {[info commands ::_${_wrappedCmd}] ne ""} {
+        # Auto-heal session state from earlier ::_<cmd> wrapper
         if {[info commands ::${_wrappedCmd}] ne ""} {
             rename ::${_wrappedCmd} ""
         }
         rename ::_${_wrappedCmd} ::${_wrappedCmd}
+    }
+    if {[info commands ::_libero_wrap_${_wrappedCmd}] ne ""} {
+        rename ::_libero_wrap_${_wrappedCmd} ""
     }
 }
 unset -nocomplain _wrappedCmd
@@ -19,7 +34,7 @@ set ConfigFileName "BuildCfg"
 # ######### SECONDARY PARAMS #############
 set resource_folder_rel_path "../src"
 set install_loc [defvar_get -name ACTEL_SW_DIR]
-set mss_config_loc [file normalize [file join $install_loc bin64 pfasc_mss]]
+set mss_config_loc [file normalize [file join $install_loc bin64 pfsoc_mss]]
 if {[info script] ne ""} {
     set local_dir [file dirname [file normalize [info script]]]
 } else {
@@ -38,12 +53,7 @@ source [file join $local_dir LiberoUtils.tcl]
 package require LiberoUtils 2.6
 
 # #######################################################################################
-# ##### COMMAND WRAPPERS:
-# ##### 1. ::source         -> deduplicates shared */components/*.tcl across *_recursive.tcl
-# #####                        tops, supports 'source -encoding ...', and tracks call stacks.
-# ##### 2. ::import_files   -> deduplicates canonical files & blocks basename collisions
-# ##### 3. ::create_links   -> across multiple *_recursive.tcl tops, constraints, and hooks.
-# ##### 4. ::import_mss_component -> prevents duplicate MSS .cxz overwrite prompts.
+# ##### COMMAND WRAPPERS
 # #######################################################################################
 
 rename ::source ::_source
@@ -64,7 +74,6 @@ proc ::source {args} {
 
     set fullpath [file normalize $file]
 
-    # Deduplicate shared component scripts only while sourcing *_recursive.tcl hierarchies
     if {$currentTop ne "" && [string match "*/components/*" $fullpath]} {
         if {[info exists sharedOwner($fullpath)]} {
             if {$sharedOwner($fullpath) ne $currentTop} {
@@ -96,21 +105,21 @@ proc ::source {args} {
 }
 
 if {[info commands ::import_files] ne ""} {
-    rename ::import_files ::_import_files
+    rename ::import_files ::_libero_orig_import_files
     proc ::import_files {args} {
         return [uplevel 1 [list ::LiberoUtils::DispatchFileRegistration import_files $args]]
     }
 }
 
 if {[info commands ::create_links] ne ""} {
-    rename ::create_links ::_create_links
+    rename ::create_links ::_libero_orig_create_links
     proc ::create_links {args} {
         return [uplevel 1 [list ::LiberoUtils::DispatchFileRegistration create_links $args]]
     }
 }
 
 if {[info commands ::import_mss_component] ne ""} {
-    rename ::import_mss_component ::_import_mss_component
+    rename ::import_mss_component ::_libero_orig_import_mss_component
     proc ::import_mss_component {args} {
         return [uplevel 1 [list ::LiberoUtils::DispatchMssImport $args]]
     }
