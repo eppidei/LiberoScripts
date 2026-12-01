@@ -194,17 +194,30 @@ flow {
 
 ## 5. CLI Arguments & Partial Re-Runs
 
-Pass space-separated `param:value` overrides or flags in Libero's **Execute Script** dialog (or `SCRIPT_ARGS:` in batch mode):
+CLI arguments (passed via Libero's **Execute Script** dialog or `SCRIPT_ARGS:` in batch mode) were primarily conceived to **re-run specific portions of the flow without starting from scratch**.
 
-| Argument / Flag | Type | Description |
+### Why Partial Re-Runs Matter
+Full FPGA builds (project creation, IP core setup, synthesis, and place-and-route) can take a long time. When developing or debugging late-stage steps—for example, iteratively testing a custom Tcl hook in `src/userscripts/` (`flow.hooks.post_prog_data`) that configures SRAM/sNVM/uPROM/eNVM clients right before `generate_design_initialization_data`—rebuilding the `.prjx` project and re-running synthesis/P&R on every edit is impractical.
+
+By passing `SKIP_*` flags against an already-open Libero project, you can jump straight to the stage under test:
+* **Testing a `post_prog_data` / client initialization user script:** Pass `SKIP_PRJ SKIP_BUILD` so the script skips project creation, synthesis, and place-and-route, executing only Stage 8 (`GENERATEPROGRAMMINGDATA` $\rightarrow$ `post_prog_data` user script $\rightarrow$ `generate_design_initialization_data` $\rightarrow$ bitstream/SPI generation).
+* **Validating project creation, hierarchy, or a testbench top only:** Pass `SKIP_BUILD SKIP_PROG` (optionally with `top:<TB_Module>`) to build the `.prjx` project and stop before synthesis.
+* **Re-running Synthesis & Place-and-Route on an open project:** Pass `SKIP_PRJ` (which also avoids Libero's same-session `new_project` cache quirk).
+
+### Supported CLI Arguments & Flags
+
+| Argument / Flag | Status | Description |
 | :--- | :--- | :--- |
-| `SKIP_PRJ` | Flag | Skips `new_project`, hierarchy sourcing, and constraints—runs build/prog on the open project. |
-| `SKIP_BUILD` | Flag | Skips `SYNTHESIZE`, `PLACEROUTE`, and `VERIFYTIMING`. |
-| `SKIP_PROG` | Flag | Skips bitstream, programming data, and SPI flash image generation. |
-| `top:<Module>` | `key:val` | Overrides `project.top_level` (e.g., `top:CAM_TOP_TB`). |
-| `constraints_mode:<link\|import>` | `key:val` | Overrides `constraints.mode` for a single run. |
-| `family:<F> die:<D> package:<P>` | `key:val` | Overrides target device parameters (optional `speed:<S>`, `voltage:<V>`, `range:<R>`). |
-| `ICICLE_KIT` / `KIT300T` / `SPLASHKIT` | Flag | Applies built-in Microchip evaluation kit device presets. |
+| `SKIP_PRJ` | Active | Skips `new_project`, hierarchy sourcing, and constraints—runs build/prog on the currently open project. |
+| `SKIP_BUILD` | Active | Skips `SYNTHESIZE`, `PLACEROUTE`, and `VERIFYTIMING`. |
+| `SKIP_PROG` | Active | Skips programming data, client initialization, bitstream, and SPI flash image generation. |
+| `top:<Module>` | Active | Overrides `project.top_level` for the run (e.g., `top:CAM_TOP_TB`). |
+| `constraints_mode:<link\|import>` | Active | Overrides `constraints.mode` for a single run. |
+| `family:<F> die:<D> package:<P>` | Active | Overrides target device parameters on CLI (with optional `speed:<S>`, `voltage:<V>`, `range:<R>`). |
+| `ICICLE_KIT` / `KIT300T` / `SPLASHKIT` | **WIP / Planned** | Development kit presets (see note below). |
+
+> **Note on Development Kit / Board Presets (`ICICLE_KIT`, `KIT300T`, `SPLASHKIT`):**  
+> The board-related CLI flags (`CheckSpecificKit` and `LoadRefKitConstraints`) were initially conceived to quickly spin up a base project for a known Microchip evaluation kit with pre-matched device parameters (family, die, package, speed grade, core voltage) and reference board pinout `.pdc` constraints. **This is a planned feature not yet fully implemented**—for production designs, define your target device and board `.pdc` files explicitly in `src/BuildCfg.tcl`.
 
 ## 6. Framework Architecture & Why Command Interception Exists
 
@@ -267,10 +280,10 @@ Configuration is validated into an immutable nested Tcl `dict` (`DefaultConfig`)
 | `EnsureFolderStructure` | Creates missing standard subdirectories under `src/` (excluding `src/softconsole/hss` for clean git subtree add). |
 | `CheckVault` / `CheckWinPathLength` / `CheckLiberoVersion` | Configures custom vault paths, enforces `< 90` char Windows path limit, and checks `major.minor` Libero version. |
 | `SearchCores` / `AssociateRepo` / `DownloadCores` | Scans `src/components/*.tcl` for `-core_vlnv` entries and downloads missing cores into the vault. |
-| `ParseArguments` / `CheckSpecificKit` / `PrintHelp` | Parses CLI `key:val` overrides, control flags (`SKIP_*`), and evaluation kit presets. |
+| `ParseArguments` / `CheckSpecificKit` / `PrintHelp` | Parses CLI `key:val` overrides, partial re-run flags (`SKIP_*`), and planned evaluation kit presets. |
 | `CreateNewProject` | Resolves device parameters, cleans existing `build/`, and runs `new_project`. |
 | `SourceRecursiveTcl` / `PickTopLevel` | Sources all `src/*_recursive.tcl` hierarchies and selects the active synthesis or testbench root module. |
-| `LoadConstraints` / `LoadRefKitConstraints` / `DeriveConstraints` | Links or imports `.sdc`/`.pdc`/`.fdc`/`.ndc` constraints, organizes them per tool, and runs `derive_constraints_sdc`. |
+| `LoadConstraints` / `LoadRefKitConstraints` / `DeriveConstraints` | Links or imports `.sdc`/`.pdc`/`.fdc`/`.ndc` constraints, organizes them per tool, and runs `derive_constraints_sdc` (`LoadRefKitConstraints` is a WIP kit helper). |
 | `ConfigTool` / `RunTool` / `SourceScript` | Applies tool parameters, executes `flow.commands` stages, and runs `src/userscripts/` hooks. |
 | `ImportMss` / `PullHssSubtree` | Generates/imports PolarFire SoC `.cxz` from `src/MSS/<mss_cfg>.cfg` via `pfsoc_mss` and manages the HSS git subtree. |
 
