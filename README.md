@@ -57,7 +57,6 @@ Configure `LiberoManifest.cfg` in the companion [**`LiberoManifest`**](https://g
 *(Note: When cloning an **existing** project repository later, skip initial bootstrapping—`git clone` already brings both `src/` and `scripts/`).*
 
 ### Step 2 — Extract Tcl Hierarchy & Copy Sources into `src/`
-*(Note: Because [`LiberoManifest`](https://github.com/eppidei/LiberoManifest) pre-creates all `src/` folders during Step 1, you can populate them immediately. `EnsureFolderStructure` in `LiberoUtils` acts only as a runtime safety check to recreate any empty folders that Git omitted after a `git clone`).*
 
 1. **Export Hierarchical Tcl:** In your reference Libero project, right-click the top-level module in **Design Hierarchy → Export Script...** (hierarchical). Copy `<TOP>_recursive.tcl` into `src/` and the exported `components/*.tcl` files into `src/components/`. *(Export any testbench or variant tops the same way as `<TB_TOP>_recursive.tcl` into `src/`).*
 2. **Copy Design Sources:** Place RTL files in `src/hdl/`, constraints (`.sdc`, `.pdc`, `.fdc`, `.ndc`) in `src/constraints/`, PolarFire SoC `<MSS>.cfg` in `src/MSS/` (never `.cxz`), and optional hook scripts in `src/userscripts/`.
