@@ -1,6 +1,6 @@
 # Microchip Libero SoC Git-Friendly Build Framework (`LiberoScripts` v2.6)
 
-A modular, Git-first Tcl automation framework for **Microchip Libero SoC** (PolarFire, PolarFire SoC, SmartFusion2, IGLOO2, RTG4), designed to work seamlessly alongside the companion [**`LiberoManifest`**](https://github.com/eppidei/LiberoManifest) workspace bootstrapper. It decouples human-authored design sources (`src/`) from disposable Libero `.prjx` build databases (`build/`) so teams can put FPGA/SoC designs under clean Git configuration control.
+A modular, Git-first Tcl automation framework for **Microchip Libero SoC** (PolarFire, PolarFire SoC, SmartFusion2, IGLOO2, RTG4), designed to work seamlessly alongside the companion [**`LiberoManifest`**](https://github.com/eppidei/LiberoManifest) workspace bootstrapper. Built around Libero's native **SmartDesign hierarchical Tcl export** capability, it decouples human-authored design sources (`src/`) from disposable Libero `.prjx` build databases (`build/`) so teams can put FPGA/SoC designs under clean Git configuration control and automate project reconstruction.
 
 ## Table of Contents
 
@@ -16,7 +16,7 @@ A modular, Git-first Tcl automation framework for **Microchip Libero SoC** (Pola
 
 ## 1. Rationale: Why This Framework Exists
 
-Native Libero SoC `.prjx` projects mix human-authored files, generated IP wrappers, synthesis netlists, and binary databases in one folder—making Git merges, code reviews, portable builds, and tool version upgrades painful:
+Native Libero SoC `.prjx` projects mix human-authored files, generated IP wrappers, synthesis netlists, and binary databases in one folder—making Git merges, code reviews, portable builds, and tool version upgrades painful. By leveraging Libero's ability to export a SmartDesign top-level hierarchy as pure Tcl (`*_recursive.tcl` + `components/*.tcl`) and building an orchestration layer around it, this framework provides:
 
 * **Disposable `build/` vs. Tracked `src/`:** All human-authored files live in `src/` and `scripts/`. The `.prjx` project inside `build/` is Git-ignored and regenerated deterministically at any time.
 * **Flexible Source Management (`create_links` vs. `import_files`):** Both linking and importing are fully supported, with an important distinction in where each is controlled:
@@ -58,11 +58,11 @@ Configure `LiberoManifest.cfg` in the companion [**`LiberoManifest`**](https://g
 
 ### Step 2 — Extract Tcl Hierarchy & Copy Sources into `src/`
 
-1. **Export Hierarchical Tcl:** In your reference Libero project, right-click the top-level module in **Design Hierarchy → Export Script...** (hierarchical). Copy `<TOP>_recursive.tcl` into `src/` and the exported `components/*.tcl` files into `src/components/`. *(Export any testbench or variant tops the same way as `<TB_TOP>_recursive.tcl` into `src/`).*
+1. **Export Hierarchical Tcl:** In your reference Libero project, right-click the SmartDesign top-level module in **Design Hierarchy → Export Script...** (hierarchical). Copy `<TOP>_recursive.tcl` (and `hdl_source.tcl` if generated separately) into `src/` and the exported `components/*.tcl` files into `src/components/`. *(Export any testbench or variant tops the same way as `<TB_TOP>_recursive.tcl` into `src/`).*
 2. **Copy Design Sources:** Place RTL files in `src/hdl/`, constraints (`.sdc`, `.pdc`, `.fdc`, `.ndc`) in `src/constraints/`, PolarFire SoC `<MSS>.cfg` in `src/MSS/` (never `.cxz`), and optional hook scripts in `src/userscripts/`.
 3. **Review `hdl_source` Paths & Link/Import Commands in `<TOP>_recursive.tcl`:**  
    Unlike constraints (whose `"link"` vs. `"import"` mode is controlled centrally in `BuildCfg.tcl`), **HDL link vs. import behavior is generated automatically by Libero during the Tcl export** based on how the original project was built (linked files export as `create_links`, imported files export as `import_files`).  
-   Update the `hdl_source` paths in `<TOP>_recursive.tcl` to point to `src/hdl/` (using forward slashes `/` or `$::env(SOC_SRC_ROOT)`), and either keep the exported command as-is or edit `<TOP>_recursive.tcl` to change the behavior:
+   Update the `hdl_source` paths in `<TOP>_recursive.tcl` (or `hdl_source.tcl`) to point to `src/hdl/` (using forward slashes `/` or `$::env(SOC_SRC_ROOT)`), and either keep the exported command as-is or edit the file to change the behavior:
    * **Link in-place (`create_links`):** Keeps HDL files in `src/hdl/` so edits made inside Libero are immediately visible to Git without copying files back:
      ```tcl
      create_links \
@@ -102,11 +102,20 @@ git remote add origin https://github.com/<your-org>/<PROJECT_NAME>.git
 git push -u origin main
 ```
 
-### Day-to-Day Maintenance
-* **If Using Linked Sources (`create_links` in `hdl_source.tcl` / `constraints.mode "link"` in `BuildCfg.tcl`):** Edits saved in Libero's HDL editor, I/O Editor, ChipPlanner, or SmartTime modify `src/` directly—review via `git diff` and commit.
-* **If Using Imported Sources (`import_files` in `hdl_source.tcl` / `constraints.mode "import"` in `BuildCfg.tcl`):** Libero saves edits into the local copies inside `build/hdl/` (or `build/constraint/`). Before committing, **synchronize/copy any modified files from `build/hdl/` (or `build/constraint/`) back into `src/hdl/` (or `src/constraints/`)**—otherwise regenerating the project will overwrite `build/` from the older `src/` files.
-* **SmartDesign / IP Changes:** Whenever you modify a SmartDesign canvas or IP core in the GUI, **Export Script** for that block back into `src/components/` (or `<TOP>_recursive.tcl` into `src/`) and commit.
-* **Subtree Sync:** Pull script updates via `git subtree pull --prefix scripts <LiberoScripts_URL> main --squash`, or push improvements back via `git subtree push --prefix scripts <LiberoScripts_URL> main`.
+### Incremental Commits During Active Development
+As you iterate on SmartDesign canvases, IP configurations, RTL, or constraints inside the generated Libero project (`build/`), commit incremental milestones back to Git using this 3-step cycle:
+
+1. **Re-Export the Top-Level Hierarchy to a Temporary Folder:**  
+   In Libero's **Design Hierarchy**, right-click your top-level module → **Export Script...** (hierarchical) into a temporary staging folder outside `src/`. *(Exporting to a staging folder first prevents Libero from overwriting customized `$::env(...)` or `create_links` paths in `src/` blindly).*
+2. **Merge the Exported Tcl Content into `src/`:**  
+   Merge the updated `<TOP>_recursive.tcl`, `hdl_source.tcl` (if newly added RTL files were registered), and `components/*.tcl` from the temporary export folder into `src/` and `src/components/`. Using a visual diff/merge tool (e.g., WinMerge, Meld, Beyond Compare, or VS Code Diff) makes it easy to bring in new/updated SmartDesign connections and IP blocks while preserving your portable `hdl_source` paths.
+3. **Synchronize HDL & Constraints (Only Required If Imported):**  
+   * **If HDL and constraints are linked (`create_links` and `constraints.mode "link"`):** Nothing else is needed—any edits made inside Libero's HDL editor, I/O Editor, ChipPlanner, or SmartTime were already saved directly inside `src/hdl/` and `src/constraints/`.
+   * **If HDL and/or constraints are imported (`import_files` and/or `constraints.mode "import"`):** Merge any modified or newly created files from `build/hdl/` into `src/hdl/` and from `build/constraint/` into `src/constraints/` (again, a folder diff tool is recommended to inspect changes carefully before overwriting `src/`). Also update `src/BuildCfg.tcl` if you added new constraint filenames.
+
+Finally, inspect `git diff` / `git status` and commit your clean incremental changes in `src/`.
+
+*(Subtree Sync Tip: Pull framework updates anytime via `git subtree pull --prefix scripts <LiberoScripts_URL> main --squash`, or push script improvements upstream via `git subtree push --prefix scripts <LiberoScripts_URL> main`.)*
 
 ## 4. Upgrading a Design to a New Libero SoC Version
 
@@ -117,7 +126,7 @@ Because `LiberoScripts` reconstructs `build/` from pure text Tcl definitions (an
 1. **Update the Target Version in `src/BuildCfg.tcl`:**  
    Set `project.version_tested` (and `project.vault_location` if you maintain version-specific vaults) to match the new Libero SoC release (e.g., `"2025.1"`).
 2. **Update Version-Coupled IP Cores in `src/components/*.tcl`:**  
-   Review the IP core scripts inside `src/components/*.tcl` ( specifically their `-core_vlnv` version strings and `sd_instantiate_core` calls):
+   Review the IP core scripts inside `src/components/*.tcl` (specifically their `-core_vlnv` version strings and `sd_instantiate_core` calls):
    * **Version-independent Catalog IPs:** Many standard DirectCore / SgCore blocks remain usable across Libero releases without changes (`SearchCores` / `DownloadCores` will automatically fetch them into the new vault if missing).
    * **Libero-version-coupled IPs:** System Builder blocks, family-specific transceivers/DDR/PF_CCC/PF_INIT_MONITOR macros, or PolarFire SoC MSS components tightly bound to a specific Libero SoC release must have their VLNV version numbers (or exported `src/components/<core>.tcl` / `src/MSS/<mss>.cfg` configurations) updated to the version shipped with the new Libero release.
 3. **Regenerate `build/` from Scratch:**  
