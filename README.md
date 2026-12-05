@@ -1,4 +1,4 @@
-# Microchip Libero SoC Git-Friendly Build Framework (`LiberoScripts` v2.6)
+# Microchip Libero SoC Git-Friendly Build Framework
 
 A modular, Git-first Tcl automation framework for **Microchip Libero SoC** (PolarFire, PolarFire SoC, SmartFusion2, IGLOO2, RTG4), designed to work seamlessly alongside the companion [**`LiberoManifest`**](https://github.com/eppidei/LiberoManifest) workspace bootstrapper. Built around Libero's native **SmartDesign hierarchical Tcl export** capability, it decouples human-authored design sources (`src/`) from disposable Libero `.prjx` build databases (`build/`) so teams can put FPGA/SoC designs under clean Git configuration control and automate project reconstruction.
 
