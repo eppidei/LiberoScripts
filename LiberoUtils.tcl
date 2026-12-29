@@ -3010,11 +3010,17 @@ proc ::LiberoUtils::BuildSoftConsole {iCfgDict iMainScriptFolder iResourceDir iB
             }
             file mkdir $scWsDir
 
+            if {[regexp {^[A-Za-z]:/} $projAbsDir]} {
+                set importUri "file:/[string map {" " "%20"} $projAbsDir]"
+            } else {
+                set importUri $projAbsDir
+            }
+
             set cdtArgs [list \
                 -nosplash \
                 -application org.eclipse.cdt.managedbuilder.core.headlessbuild \
                 -data $scWsDir \
-                -import $projAbsDir \
+                -import $importUri \
             ]
 
             if {[llength $cfgList] == 0 || ([llength $cfgList] == 1 && [string equal -nocase [lindex $cfgList 0] "all"])} {
@@ -3046,6 +3052,15 @@ proc ::LiberoUtils::BuildSoftConsole {iCfgDict iMainScriptFolder iResourceDir iB
 
             set hasMakeErr [regexp {(?m)(?:make(?:\[\d+\])?:\s*\*\*\*|Build Failed|Error: Program "[^"]+" not found in PATH|collect2(?:\.exe)?: error:)} $buildOut]
             if {$exitFailed || $hasMakeErr} {
+                set metaLog [file join $scWsDir .metadata .log]
+                if {[file isfile $metaLog]} {
+                    catch {
+                        set mfd [open $metaLog r]
+                        set mtxt [read $mfd 65536]
+                        close $mfd
+                        append buildOut "\n--- Eclipse Workspace Log ($metaLog) ---\n$mtxt"
+                    }
+                }
                 ERR_MSG "Headless SoftConsole build output for '$cdtProjName':\n$buildOut"
                 error "Headless SoftConsole build failed for project '$cdtProjName' (after ${elapsedSec}s)."
             }
