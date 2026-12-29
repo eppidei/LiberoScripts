@@ -50,7 +50,8 @@ Native Libero SoC `.prjx` projects mix human-authored files, generated IP wrappe
 │   ├── softconsole/                # SoftConsole Eclipse CDT projects & HSS subtree
 │   ├── clients/                    # Memory initialization clients (ram, snvm, spi, uprom, envm)
 │   └── userscripts/                # Optional pre/post stage Tcl hooks
-└── build/                          # Generated Libero project (.prjx) & sc_workspace [GIT-IGNORED]
+├── build/                          # Generated Libero hardware project (.prjx) [GIT-IGNORED]
+└── sc_workspace/                   # Generated SoftConsole Eclipse workspace (GUI-ready) [GIT-IGNORED]
 ```
 
 ## 3. Step-by-Step Workflow: Putting a Project Under Configuration Control

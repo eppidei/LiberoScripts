@@ -3067,8 +3067,9 @@ proc ::LiberoUtils::BuildSoftConsole {iCfgDict iMainScriptFolder iResourceDir iB
     set oldJavaEnv [expr {$hadJavaEnv ? $::env(JAVA_HOME) : ""}]
     set oldPathEnv [expr {[info exists ::env(PATH)] ? $::env(PATH) : ""}]
 
+    set repoRoot  [file normalize [file join $iResourceDir ..]]
     set scBaseDir [file normalize [file join $iResourceDir softconsole]]
-    set scWsDir   [string map {"\\" "/"} [file normalize [file join $iBuildDir sc_workspace]]]
+    set scWsDir   [string map {"\\" "/"} [file normalize [file join $repoRoot sc_workspace]]]
 
     try {
         set ::env(SC_INSTALL_DIR) $scRoot
@@ -3120,9 +3121,6 @@ proc ::LiberoUtils::BuildSoftConsole {iCfgDict iMainScriptFolder iResourceDir iB
             set doClean     [expr {[string trim [CfgGet $entry {clean} 1]] ne "0"}]
             set buildFlag   [expr {$doClean ? "-cleanBuild" : "-build"}]
 
-            if {$doClean && [file isdirectory $scWsDir]} {
-                file delete -force $scWsDir
-            }
             file mkdir $scWsDir
 
             if {[regexp {^[A-Za-z]:/} $projAbsDir]} {
@@ -3131,32 +3129,49 @@ proc ::LiberoUtils::BuildSoftConsole {iCfgDict iMainScriptFolder iResourceDir iB
                 set importUri $projAbsDir
             }
 
-            set cdtArgs [list \
+            set projMetaDir [file join $scWsDir .metadata .plugins org.eclipse.core.resources .projects $cdtProjName]
+            set alreadyImported [file isdirectory $projMetaDir]
+
+            set baseCdtArgs [list \
                 -nosplash \
                 --launcher.suppressErrors \
                 -application org.eclipse.cdt.managedbuilder.core.headlessbuild \
                 -data $scWsDir \
-                -import $importUri \
             ]
 
+            set targetCdtArgs {}
             if {[llength $cfgList] == 0 || ([llength $cfgList] == 1 && [string equal -nocase [lindex $cfgList 0] "all"])} {
-                lappend cdtArgs $buildFlag "all"
+                lappend targetCdtArgs $buildFlag "all"
                 set targetDesc "all configurations"
             } else {
                 foreach cfgName $cfgList {
                     set cleanCfg [string trim $cfgName]
                     if {$cleanCfg ne ""} {
-                        lappend cdtArgs $buildFlag "${cdtProjName}/${cleanCfg}"
+                        lappend targetCdtArgs $buildFlag "${cdtProjName}/${cleanCfg}"
                     }
                 }
                 set targetDesc "configs: $cfgList"
             }
 
-            INFO_MSG "Building SoftConsole project '$cdtProjName' ($targetDesc) from $projAbsDir ..."
+            if {$alreadyImported} {
+                set cdtArgs [concat $baseCdtArgs $targetCdtArgs]
+                INFO_MSG "Building SoftConsole project '$cdtProjName' ($targetDesc) in existing workspace $scWsDir ..."
+            } else {
+                set cdtArgs [concat $baseCdtArgs [list -import $importUri] $targetCdtArgs]
+                INFO_MSG "Importing & building SoftConsole project '$cdtProjName' ($targetDesc) in $scWsDir ..."
+            }
             DEBUG_MSG $DebugThisScript "exec -- $eclipseExe $cdtArgs"
 
             set t0 [SafeMillis]
             set exitFailed [catch {exec -- $eclipseExe {*}$cdtArgs 2>@1} buildOut buildOpts]
+
+            # Self-heal if repo was moved on disk leaving a stale cached project path in sc_workspace
+            if {$alreadyImported && $exitFailed && ![string match -nocase "*in use*" $buildOut]} {
+                WARN_MSG "Cached SoftConsole workspace entry for '$cdtProjName' failed; re-importing project into $scWsDir ..."
+                catch {file delete -force $projMetaDir}
+                set cdtArgs [concat $baseCdtArgs [list -import $importUri] $targetCdtArgs]
+                set exitFailed [catch {exec -- $eclipseExe {*}$cdtArgs 2>@1} buildOut buildOpts]
+            }
             set elapsedSec [format "%.2f" [expr {([SafeMillis] - $t0) / 1000.0}]]
 
             foreach outLine [split $buildOut "\n"] {
