@@ -145,6 +145,50 @@ soc {
 }
 
 # ------------------------------------------------------------------------------
+# EXTERNAL GIT REPOSITORIES (FETCHED INTO ../ext_repos/<name>)
+# ------------------------------------------------------------------------------
+ext_repos {
+    # Target parent directory relative to project repository root
+    base_dir     "ext_repos"
+
+    # Default integration mode ("subtree" | "submodule"), overridable per repo entry
+    default_mode "subtree"
+
+    # Optional list of external repositories to fetch automatically:
+    #   {
+    #       name   "cv32e40x"
+    #       url    "https://github.com/openhwfoundation/cv32e40x.git"
+    #       ref    "master"
+    #       mode   "subtree"
+    #       squash 1
+    #   }
+    repos {}
+}
+
+# ------------------------------------------------------------------------------
+# HEADLESS SOFTCONSOLE (ECLIPSE CDT) FIRMWARE BUILD
+# ------------------------------------------------------------------------------
+softconsole {
+    # Enable automatic headless SoftConsole compilation (1 = yes, 0 = no)
+    enable      0
+
+    # Optional SoftConsole root path; leave "" to auto-detect from SC_INSTALL_DIR or C:/Microchip/SoftConsole-*
+    install_dir ""
+
+    # Pipeline stage ("pre_synth" | "pre_prog_data" | "post_flow")
+    run_stage   "post_flow"
+
+    # Optional list of Eclipse CDT projects under src/softconsole/ to build:
+    #   {
+    #       path      "my-baremetal-app"
+    #       configs   {"Debug" "Release"}
+    #       clean     1
+    #       artifacts {}
+    #   }
+    projects {}
+}
+
+# ------------------------------------------------------------------------------
 # EDA TOOL PARAMETER OVERRIDES (LEAVE "" TO KEEP LIBERO DEFAULTS)
 # ------------------------------------------------------------------------------
 tools {

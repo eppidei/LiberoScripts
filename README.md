@@ -30,12 +30,15 @@ Native Libero SoC `.prjx` projects mix human-authored files, generated IP wrappe
 
 ```
 <PROJECT_NAME>/                     # Dedicated FPGA Project Git Repository
-├── .gitignore                      # Ignores build/, *.prjx, *.cxz, logs
+├── .gitignore                      # Ignores build/, *.prjx, *.cxz, firmware build dirs, logs
+├── build.bat / build.sh            # Root turnkey CLI launchers (no GUI required)
 ├── scripts/                        # Pulled via 'git subtree' from LiberoScripts
 │   ├── LiberoProject.tcl           # Main build orchestrator & command wrappers
 │   ├── LiberoUtils.tcl             # Core procedure library (::LiberoUtils v2.6)
 │   ├── BuildCfgTemplate.tcl        # Blank configuration template
+│   ├── run_build.bat / run_build.sh# Cross-platform headless CLI runners (Libero + SoftConsole)
 │   └── README.md                   # This documentation
+├── ext_repos/                      # External Git repos fetched automatically (subtree default, or submodule)
 ├── src/                            # 100% Git-tracked design sources (scaffolded by LiberoManifest)
 │   ├── BuildCfg.tcl                # Active project configuration
 │   ├── <TOP>_recursive.tcl         # Exported hierarchical Tcl for synthesis top
@@ -44,10 +47,10 @@ Native Libero SoC `.prjx` projects mix human-authored files, generated IP wrappe
 │   ├── hdl/                        # User Verilog / SystemVerilog / VHDL sources
 │   ├── constraints/                # Timing (.sdc), I/O & Floorplan (.pdc), Synplify (.fdc/.ndc)
 │   ├── MSS/                        # PolarFire SoC MSS Configurator (.cfg) files
-│   ├── softconsole/                # Firmware / Hart Software Services (HSS subtree)
+│   ├── softconsole/                # SoftConsole Eclipse CDT projects & HSS subtree
 │   ├── clients/                    # Memory initialization clients (ram, snvm, spi, uprom, envm)
 │   └── userscripts/                # Optional pre/post stage Tcl hooks
-└── build/                          # Generated Libero project (.prjx) & outputs [GIT-IGNORED]
+└── build/                          # Generated Libero project (.prjx) & sc_workspace [GIT-IGNORED]
 ```
 
 ## 3. Step-by-Step Workflow: Putting a Project Under Configuration Control
@@ -87,9 +90,10 @@ Edit `src/BuildCfg.tcl` to set:
 * `constraints` (`mode "link"` edits `src/constraints/` in-place; `mode "import"` copies into `build/constraint/`—unlike HDL, constraint linking/importing is switched directly here in `BuildCfg.tcl`),
 * `soc`, `tools`, and `flow.commands` (leave `commands {}` if you only want project creation on the first run).
 
-### Step 4 — Run `scripts/LiberoProject.tcl` & Verify
+### Step 4 — Run `build.bat` / `build.sh` (Headless) or `scripts/LiberoProject.tcl` (GUI)
+* **Turnkey Headless CLI (no GUI needed):** Run `.\build.bat` (Windows) or `./build.sh` (Linux) from the repository root (delegates to `scripts/run_build.bat` / `scripts/run_build.sh`, auto-discovers `libero` and `SoftConsole`, fetches `ext_repos`, runs the configured Libero flow, and compiles configured SoftConsole firmware projects headlessly).
 * **GUI:** Open a **fresh** Libero SoC instance → **Project → Execute Script...** → select `<PROJECT_NAME>/scripts/LiberoProject.tcl` (optionally pass `SKIP_BUILD SKIP_PROG` to test project setup first).
-* **Batch / CI:** `libero SCRIPT:scripts/LiberoProject.tcl "SCRIPT_ARGS:SKIP_BUILD SKIP_PROG" LOGFILE:scripts/libero_batch.log`
+* **Direct Libero Batch:** `libero SCRIPT:scripts/LiberoProject.tcl "SCRIPT_ARGS:SKIP_BUILD SKIP_PROG" LOGFILE:build/libero_batch.log`
 
 ### Step 5 — Commit & Baseline Under Git Configuration Control
 Once `build/` generates cleanly, commit your tracked `src/` baseline and push to your remote repository:
@@ -195,6 +199,34 @@ soc {
     hss_tag ""
 }
 
+ext_repos {
+    base_dir     "ext_repos"
+    default_mode "subtree"
+    repos {
+        {
+            name   "cv32e40x"
+            url    "https://github.com/openhwfoundation/cv32e40x.git"
+            ref    "master"
+            mode   "subtree"
+            squash 1
+        }
+    }
+}
+
+softconsole {
+    enable      1
+    install_dir ""
+    run_stage   "post_flow"
+    projects {
+        {
+            path      "my-baremetal-app"
+            configs   {"Debug" "Release"}
+            clean     1
+            artifacts {}
+        }
+    }
+}
+
 tools {
     synthesize   { retiming "" }
     placeroute   { timing_driven "true" }
@@ -236,6 +268,10 @@ By passing `SKIP_*` flags against an already-open Libero project, you can jump s
 | `SKIP_PRJ` | Active | Skips `new_project`, hierarchy sourcing, and constraints—runs build/prog on the currently open project. |
 | `SKIP_BUILD` | Active | Skips `SYNTHESIZE`, `PLACEROUTE`, and `VERIFYTIMING`. |
 | `SKIP_PROG` | Active | Skips programming data, client initialization, bitstream, and SPI flash image generation. |
+| `SKIP_EXT_REPOS` | Active | Skips `ext_repos` git subtree/submodule synchronization (for offline partial re-runs). |
+| `UPDATE_EXT_REPOS` | Active | Pulls remote updates for already-populated `ext_repos` entries (`git subtree pull` / `submodule update`). |
+| `SKIP_SC` | Active | Skips headless SoftConsole firmware compilation even when `softconsole.enable` is `1`. |
+| `ONLY_SC` | Active | Skips all Libero FPGA project/build/prog stages and executes headless SoftConsole compilation only. |
 | `top:<Module>` | Active | Overrides `project.top_level` for the run (e.g., `top:MY_TOP_TB`). |
 | `constraints_mode:<link\|import>` | Active | Overrides `constraints.mode` for a single run. |
 | `family:<F> die:<D> package:<P>` | Active | Overrides target device parameters on CLI (with optional `speed:<S>`, `voltage:<V>`, `range:<R>`). |
@@ -311,6 +347,8 @@ Configuration is validated into an immutable nested Tcl `dict` (`DefaultConfig`)
 | `LoadConstraints` / `LoadRefKitConstraints` / `DeriveConstraints` | Links or imports `.sdc`/`.pdc`/`.fdc`/`.ndc` constraints, organizes them per tool, and runs `derive_constraints_sdc` (`LoadRefKitConstraints` is a WIP kit helper). |
 | `ConfigTool` / `RunTool` / `SourceScript` | Applies tool parameters, executes `flow.commands` stages, and runs `src/userscripts/` hooks. |
 | `ImportMss` / `PullHssSubtree` | Generates/imports PolarFire SoC `.cxz` from `src/MSS/<mss_cfg>.cfg` via `pfsoc_mss` and manages the HSS git subtree. |
+| `SyncExtRepos` | Fetches and updates external Git repositories under `ext_repos/` via `git subtree` (default) or `git submodule`. |
+| `ResolveSoftConsoleDir` / `BuildSoftConsole` | Auto-discovers Microchip SoftConsole and runs headless Eclipse CDT builds into `build/sc_workspace` with artifact verification and optional client copy. |
 
 ## 9. Known Libero SoC Quirks & Best Practices
 

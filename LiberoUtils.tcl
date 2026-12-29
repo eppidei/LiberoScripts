@@ -55,6 +55,9 @@ namespace eval ::LiberoUtils {
 		ResolveMssConfiguratorExe \
         ImportMss \
         PullHssSubtree \
+        SyncExtRepos \
+        ResolveSoftConsoleDir \
+        BuildSoftConsole \
         CheckVault
 
     variable version 2.6
@@ -101,6 +104,8 @@ namespace eval ::LiberoUtils {
         {device}
         {constraints}
         {soc}
+        {ext_repos}
+        {softconsole}
         {tools}
         {tools synthesize}
         {tools placeroute}
@@ -914,6 +919,17 @@ proc ::LiberoUtils::DefaultConfig {} {
             mss_cfg ""
             hss_tag ""
         }
+        ext_repos {
+            base_dir     "ext_repos"
+            default_mode "subtree"
+            repos        {}
+        }
+        softconsole {
+            enable      0
+            install_dir ""
+            run_stage   "post_flow"
+            projects    {}
+        }
         tools {
             synthesize {
                 active_implementation      ""
@@ -1138,6 +1154,40 @@ proc ::LiberoUtils::LoadConfiguration {cfg_file {src_dir "../src"}} {
     foreach entry $rawEnvVars {
         if {[catch {dict size $entry}] || ![dict exists $entry name] || (![dict exists $entry value] && ![dict exists $entry default])} {
             error "BuildCfg error: Each entry in 'environment.vars' must be a dict with 'name' and 'value', e.g. {name \"SOC_SRC_ROOT\" value \"C:/MYPATH\"}"
+        }
+    }
+
+    set extDefMode [string tolower [string trim [CfgGet $cfg {ext_repos default_mode} "subtree"]]]
+    if {$extDefMode eq ""} {
+        set extDefMode "subtree"
+    }
+    if {$extDefMode ni {"subtree" "submodule"}} {
+        error "BuildCfg error: 'ext_repos.default_mode' must be \"subtree\" or \"submodule\" (got '$extDefMode')."
+    }
+    dict set cfg ext_repos default_mode $extDefMode
+
+    foreach repoEntry [CfgGet $cfg {ext_repos repos} {}] {
+        if {[catch {dict size $repoEntry}] || ![dict exists $repoEntry name] || ![dict exists $repoEntry url]} {
+            error "BuildCfg error: Each entry in 'ext_repos.repos' must be a dict containing at least 'name' and 'url'."
+        }
+        set entryMode [string tolower [string trim [CfgGet $repoEntry {mode} $extDefMode]]]
+        if {$entryMode ni {"subtree" "submodule"}} {
+            error "BuildCfg error: Invalid mode '$entryMode' in ext_repos.repos entry '[CfgGet $repoEntry {name}]' (use \"subtree\" or \"submodule\")."
+        }
+    }
+
+    set scStage [string tolower [string trim [CfgGet $cfg {softconsole run_stage} "post_flow"]]]
+    if {$scStage eq ""} {
+        set scStage "post_flow"
+    }
+    if {$scStage ni {"pre_synth" "pre_prog_data" "post_flow"}} {
+        error "BuildCfg error: 'softconsole.run_stage' must be \"pre_synth\", \"pre_prog_data\", or \"post_flow\" (got '$scStage')."
+    }
+    dict set cfg softconsole run_stage $scStage
+
+    foreach scEntry [CfgGet $cfg {softconsole projects} {}] {
+        if {[catch {dict size $scEntry}] || ![dict exists $scEntry path] || [string trim [CfgGet $scEntry {path} ""]] eq ""} {
+            error "BuildCfg error: Each entry in 'softconsole.projects' must be a dict containing a non-empty 'path'."
         }
     }
 
@@ -1543,6 +1593,12 @@ proc ::LiberoUtils::EnsureFolderStructure {iResourceDir} {
     } else {
         INFO_MSG "Created $createdCount missing workspace folder(s) under $iResourceDir"
     }
+
+    set extReposRoot [file normalize [file join $iResourceDir .. ext_repos]]
+    if {![file isdirectory $extReposRoot]} {
+        file mkdir $extReposRoot
+        INFO_MSG "Created missing external repositories root folder: $extReposRoot"
+    }
 }
 
 proc ::LiberoUtils::RGlob {dirlist globlist} {
@@ -1784,9 +1840,10 @@ proc ::LiberoUtils::DownloadCores {iCore2Download} {
 proc ::LiberoUtils::PrintHelp {} {
     EnterProc
     INFO_MSG "Valid CLI Params (case-insensitive): family, die, package, speed, voltage, range, top, constraints_mode"
-    INFO_MSG "Valid CLI Flags  : SKIP_PRJ, SKIP_BUILD, SKIP_PROG, ICICLE_KIT, KIT300T, SPLASHKIT"
+    INFO_MSG "Valid CLI Flags  : SKIP_PRJ, SKIP_BUILD, SKIP_PROG, SKIP_EXT_REPOS, UPDATE_EXT_REPOS, SKIP_SC, ONLY_SC, ICICLE_KIT, KIT300T, SPLASHKIT"
     INFO_MSG "Example (Synth)  -> family:PolarFire die:MPF300T package:FCVG484 constraints_mode:link"
     INFO_MSG "Example (TB Top) -> top:CAM_TOP_TB SKIP_BUILD SKIP_PROG"
+    INFO_MSG "Example (FW Only)-> ONLY_SC"
 }
 
 proc ::LiberoUtils::ParseArguments {} {
@@ -2615,6 +2672,435 @@ proc ::LiberoUtils::PullHssSubtree {iCfgDict iMainScriptFolder iResourceDir} {
     } finally {
         cd $iMainScriptFolder
     }
+}
+
+# ==============================================================================
+# EXTERNAL GIT REPOSITORIES (SUBTREE / SUBMODULE IN ext_repos/)
+# ==============================================================================
+
+proc ::LiberoUtils::SyncExtRepos {iCfgDict iMainScriptFolder iResourceDir {iVariablesList {}}} {
+    global DebugThisScript
+    EnterProc
+
+    set repoEntries [CfgGet $iCfgDict {ext_repos repos} {}]
+    if {[llength $repoEntries] == 0} {
+        DEBUG_MSG $DebugThisScript "No external repositories configured (ext_repos.repos is empty)"
+        return
+    }
+
+    set rawBaseDir [string trim [CfgGet $iCfgDict {ext_repos base_dir} "ext_repos"]]
+    if {$rawBaseDir eq ""} {
+        set rawBaseDir "ext_repos"
+    }
+    set baseDirRel [string trim [string map {"\\" "/"} $rawBaseDir] "/"]
+    if {[string first ".." $baseDirRel] != -1 || [file pathtype $baseDirRel] ne "relative"} {
+        error "BuildCfg error: 'ext_repos.base_dir' must be a clean relative path inside the project repository (got '$rawBaseDir')."
+    }
+
+    set defMode  [string tolower [string trim [CfgGet $iCfgDict {ext_repos default_mode} "subtree"]]]
+    set doUpdate [expr {"UPDATE_EXT_REPOS" in $iVariablesList}]
+    set repoRoot [file normalize [file join $iResourceDir ..]]
+
+    if {![file isdirectory [file join $repoRoot .git]]} {
+        error "Project root '$repoRoot' is not a Git repository (.git missing); cannot manage ext_repos via git subtree/submodule."
+    }
+
+    set baseDirAbs [file join $repoRoot {*}[split $baseDirRel "/"]]
+    if {![file isdirectory $baseDirAbs]} {
+        file mkdir $baseDirAbs
+    }
+
+    cd $repoRoot
+    try {
+        foreach entry $repoEntries {
+            set name [string trim [CfgGet $entry {name} ""] "/\\ "]
+            set url  [string trim [CfgGet $entry {url}  ""]]
+            set ref  [string trim [CfgGet $entry {ref}  ""]]
+            set mode [string tolower [string trim [CfgGet $entry {mode} $defMode]]]
+            set squashVal [string trim [CfgGet $entry {squash} 1]]
+            set doSquash  [expr {$squashVal eq "0" ? 0 : 1}]
+
+            if {$name eq "" || $url eq ""} {
+                error "Malformed entry in ext_repos.repos: both 'name' and 'url' must be non-empty ('$entry')."
+            }
+
+            set relPrefix "${baseDirRel}/${name}"
+            set targetAbs [file join $repoRoot {*}[split $relPrefix "/"]]
+            set subItems  [expr {[file isdirectory $targetAbs] ? [glob -nocomplain -directory $targetAbs * .*] : {}}]
+            set isPopulated 0
+            foreach item $subItems {
+                set tail [file tail $item]
+                if {$tail ne "." && $tail ne ".."} {
+                    set isPopulated 1
+                    break
+                }
+            }
+
+            if {$mode eq "subtree"} {
+                if {$ref eq ""} {
+                    set ref "HEAD"
+                }
+                if {!$isPopulated} {
+                    if {[file isdirectory $targetAbs]} {
+                        file delete -force $targetAbs
+                    }
+                    if {[catch {exec git status --porcelain -uno 2>@1} trackedDirty]} {
+                        error "Failed checking git status in '$repoRoot': $trackedDirty"
+                    }
+                    if {[string trim $trackedDirty] ne ""} {
+                        error "Cannot run initial 'git subtree add' for '$relPrefix' because tracked files have uncommitted changes:\n$trackedDirty\nCommit or stash tracked changes first (or pass SKIP_EXT_REPOS)."
+                    }
+                    set cmd [list git subtree add --prefix=$relPrefix $url $ref]
+                    if {$doSquash} {
+                        lappend cmd --squash
+                    }
+                    INFO_MSG "Fetching external repo '$name' via git subtree ($url @ $ref) -> $relPrefix ..."
+                    if {[catch {exec -ignorestderr -- {*}$cmd} subOut subOpts]} {
+                        DEBUG_MSG $DebugThisScript "git subtree add error: $subOpts | $subOut"
+                        error "git subtree add failed for '$name' ($url @ $ref): $subOut"
+                    }
+                    INFO_MSG "Added external repo '$name' into $relPrefix"
+                } elseif {$doUpdate} {
+                    if {[catch {exec git status --porcelain -uno 2>@1} trackedDirty]} {
+                        error "Failed checking git status in '$repoRoot': $trackedDirty"
+                    }
+                    if {[string trim $trackedDirty] ne ""} {
+                        error "Cannot run 'git subtree pull' for '$relPrefix' while tracked files have uncommitted changes:\n$trackedDirty"
+                    }
+                    set cmd [list git subtree pull --prefix=$relPrefix $url $ref]
+                    if {$doSquash} {
+                        lappend cmd --squash
+                    }
+                    INFO_MSG "Updating external repo '$name' via git subtree ($url @ $ref) -> $relPrefix ..."
+                    if {[catch {exec -ignorestderr -- {*}$cmd} subOut subOpts]} {
+                        error "git subtree pull failed for '$name' ($url @ $ref): $subOut"
+                    }
+                    INFO_MSG "Updated external repo '$name' in $relPrefix"
+                } else {
+                    INFO_MSG "External repo '$name' already present at $relPrefix (pass UPDATE_EXT_REPOS to update)"
+                }
+            } elseif {$mode eq "submodule"} {
+                if {!$isPopulated} {
+                    set hasGitmoduleEntry 0
+                    set gitmodulesFile [file join $repoRoot .gitmodules]
+                    if {[file isfile $gitmodulesFile]} {
+                        set gfd [open $gitmodulesFile r]
+                        set gtxt [read $gfd]
+                        close $gfd
+                        if {[string first $relPrefix $gtxt] != -1} {
+                            set hasGitmoduleEntry 1
+                        }
+                    }
+                    if {$hasGitmoduleEntry} {
+                        INFO_MSG "Initializing existing git submodule '$name' -> $relPrefix ..."
+                        if {[catch {exec -ignorestderr -- git submodule update --init --recursive -- $relPrefix} smOut]} {
+                            error "git submodule update --init failed for '$relPrefix': $smOut"
+                        }
+                    } else {
+                        if {[file isdirectory $targetAbs]} {
+                            file delete -force $targetAbs
+                        }
+                        INFO_MSG "Adding external repo '$name' via git submodule ($url) -> $relPrefix ..."
+                        if {[catch {exec -ignorestderr -- git submodule add -- $url $relPrefix} smOut]} {
+                            error "git submodule add failed for '$name' ($url): $smOut"
+                        }
+                    }
+                    if {$ref ne "" && $ref ne "HEAD"} {
+                        INFO_MSG "Checking out ref '$ref' in submodule $relPrefix ..."
+                        if {[catch {exec -ignorestderr -- git -C $targetAbs checkout $ref} coOut]} {
+                            catch {exec -ignorestderr -- git -C $targetAbs fetch --all --tags}
+                            if {[catch {exec -ignorestderr -- git -C $targetAbs checkout $ref} coOut2]} {
+                                error "Failed checking out ref '$ref' in submodule '$relPrefix': $coOut2"
+                            }
+                        }
+                    }
+                    INFO_MSG "Initialized external repo '$name' via git submodule at $relPrefix"
+                } elseif {$doUpdate} {
+                    INFO_MSG "Updating git submodule '$name' ($relPrefix) ..."
+                    catch {exec -ignorestderr -- git -C $targetAbs fetch --all --tags}
+                    if {$ref ne "" && $ref ne "HEAD"} {
+                        if {[catch {exec -ignorestderr -- git -C $targetAbs checkout $ref} coOut]} {
+                            error "Failed checking out ref '$ref' in submodule '$relPrefix': $coOut"
+                        }
+                    } else {
+                        if {[catch {exec -ignorestderr -- git submodule update --remote --recursive -- $relPrefix} smOut]} {
+                            error "git submodule update --remote failed for '$relPrefix': $smOut"
+                        }
+                    }
+                    INFO_MSG "Updated external repo '$name' in $relPrefix"
+                } else {
+                    INFO_MSG "External repo '$name' already present at $relPrefix (pass UPDATE_EXT_REPOS to update)"
+                }
+            } else {
+                error "Unsupported ext_repos mode '$mode' for '$name'."
+            }
+        }
+    } finally {
+        cd $iMainScriptFolder
+    }
+}
+
+# ==============================================================================
+# HEADLESS SOFTCONSOLE (ECLIPSE CDT) FIRMWARE BUILDER
+# ==============================================================================
+
+proc ::LiberoUtils::ResolveSoftConsoleDir {iCfgDict} {
+    EnterProc
+
+    set isWindows [expr {[string equal -nocase $::tcl_platform(platform) "windows"]}]
+    set candidates {}
+
+    set cfgDir [string trim [CfgGet $iCfgDict {softconsole install_dir} ""]]
+    if {$cfgDir ne ""} {
+        lappend candidates [ExpandEnvTokens $cfgDir ""]
+    }
+    if {[info exists ::env(SC_INSTALL_DIR)] && [string trim $::env(SC_INSTALL_DIR)] ne ""} {
+        lappend candidates [string trim $::env(SC_INSTALL_DIR) " \x22"]
+    }
+
+    if {$isWindows} {
+        foreach rootDir {"C:/Microchip" "C:/Microsemi"} {
+            if {[file isdirectory $rootDir]} {
+                set found [lsort -dictionary [glob -nocomplain -directory $rootDir -type d "SoftConsole*"]]
+                for {set idx [expr {[llength $found] - 1}]} {$idx >= 0} {incr idx -1} {
+                    lappend candidates [lindex $found $idx]
+                }
+            }
+        }
+    } else {
+        set searchRoots [list "/opt/microchip" "/usr/local/microchip"]
+        if {[info exists ::env(HOME)]} {
+            lappend searchRoots [file join $::env(HOME) Microchip] [file join $::env(HOME) microsemi]
+        }
+        foreach rootDir $searchRoots {
+            if {[file isdirectory $rootDir]} {
+                set found [lsort -dictionary [glob -nocomplain -directory $rootDir -type d "SoftConsole*"]]
+                for {set idx [expr {[llength $found] - 1}]} {$idx >= 0} {incr idx -1} {
+                    lappend candidates [lindex $found $idx]
+                }
+            }
+        }
+    }
+
+    foreach cand $candidates {
+        set norm [string map {"\\" "/"} [file normalize $cand]]
+        if {![file isdirectory $norm]} {
+            continue
+        }
+        if {$isWindows} {
+            foreach exeRel {"eclipse/eclipsec.exe" "eclipse/eclipse.exe"} {
+                set exeAbs [file join $norm {*}[split $exeRel "/"]]
+                if {[file isfile $exeAbs]} {
+                    return [list $norm [string map {"\\" "/"} $exeAbs]]
+                }
+            }
+        } else {
+            set exeAbs [file join $norm eclipse eclipse]
+            if {[file isfile $exeAbs]} {
+                return [list $norm $exeAbs]
+            }
+        }
+    }
+
+    error "SoftConsole installation could not be found (checked softconsole.install_dir='$cfgDir', env(SC_INSTALL_DIR), and standard Microchip/SoftConsole-* directories)."
+}
+
+proc ::LiberoUtils::ReadCdtProjectName {projDir} {
+    set dotProj [file join $projDir .project]
+    if {![file isfile $dotProj]} {
+        error "SoftConsole Eclipse '.project' file not found in '$projDir'."
+    }
+    set fd [open $dotProj r]
+    set xml [read $fd 262144]
+    close $fd
+
+    if {[regexp {<projectDescription>.*?<name>\s*([^<\r\n]+?)\s*</name>} $xml -> parsedName]} {
+        return [string trim $parsedName]
+    }
+    return [file tail $projDir]
+}
+
+proc ::LiberoUtils::BuildSoftConsole {iCfgDict iMainScriptFolder iResourceDir iBuildDir {iForceEnable 0}} {
+    global DebugThisScript
+    EnterProc "force=$iForceEnable"
+
+    set enabled [expr {$iForceEnable || [string trim [CfgGet $iCfgDict {softconsole enable} 0]] eq "1"}]
+    if {!$enabled} {
+        DEBUG_MSG $DebugThisScript "Headless SoftConsole build disabled (softconsole.enable = 0)"
+        return 0
+    }
+
+    set projects [CfgGet $iCfgDict {softconsole projects} {}]
+    if {[llength $projects] == 0} {
+        if {$iForceEnable} {
+            WARN_MSG "ONLY_SC requested, but 'softconsole.projects' in BuildCfg is empty."
+        } else {
+            WARN_MSG "softconsole.enable is 1, but 'softconsole.projects' is empty; nothing to build."
+        }
+        return 0
+    }
+
+    lassign [ResolveSoftConsoleDir $iCfgDict] scRoot eclipseExe
+    INFO_MSG "Using SoftConsole installation: $scRoot ($eclipseExe)"
+
+    set isWindows [expr {[string equal -nocase $::tcl_platform(platform) "windows"]}]
+    set pathSep   [expr {$isWindows ? ";" : ":"}]
+
+    set hadScEnv   [info exists ::env(SC_INSTALL_DIR)]
+    set oldScEnv   [expr {$hadScEnv ? $::env(SC_INSTALL_DIR) : ""}]
+    set hadJavaEnv [info exists ::env(JAVA_HOME)]
+    set oldJavaEnv [expr {$hadJavaEnv ? $::env(JAVA_HOME) : ""}]
+    set oldPathEnv [expr {[info exists ::env(PATH)] ? $::env(PATH) : ""}]
+
+    set scBaseDir [file normalize [file join $iResourceDir softconsole]]
+    set scWsDir   [string map {"\\" "/"} [file normalize [file join $iBuildDir sc_workspace]]]
+
+    try {
+        set ::env(SC_INSTALL_DIR) $scRoot
+        set bundledJre [file join $scRoot eclipse jre]
+        if {[file isdirectory $bundledJre]} {
+            set ::env(JAVA_HOME) [string map {"\\" "/"} $bundledJre]
+        }
+
+        set extraPaths {}
+        foreach subPath {
+            "build_tools/bin"
+            "riscv-unknown-elf-gcc/bin"
+            "riscv64-unknown-elf-gcc/bin"
+            "arm-none-eabi-gcc/bin"
+            "python3"
+            "eclipse/jre/bin"
+        } {
+            set absToolDir [file join $scRoot {*}[split $subPath "/"]]
+            if {[file isdirectory $absToolDir]} {
+                lappend extraPaths [file nativename $absToolDir]
+            }
+        }
+        if {[llength $extraPaths] > 0} {
+            set ::env(PATH) "[join $extraPaths $pathSep]${pathSep}${oldPathEnv}"
+        }
+
+        set eclipseWorkDir [file join $scRoot eclipse]
+        cd $eclipseWorkDir
+
+        foreach entry $projects {
+            set rawProjPath [string trim [CfgGet $entry {path} ""]]
+            set expandedPath [ExpandEnvTokens $rawProjPath ""]
+            if {[file pathtype $expandedPath] eq "relative"} {
+                set projAbsDir [file normalize [file join $scBaseDir $expandedPath]]
+            } else {
+                set projAbsDir [file normalize $expandedPath]
+            }
+            set projAbsDir [string map {"\\" "/"} $projAbsDir]
+
+            if {![file isdirectory $projAbsDir]} {
+                error "SoftConsole project directory does not exist: '$projAbsDir' (configured as '$rawProjPath')."
+            }
+            if {![file isfile [file join $projAbsDir .cproject]]} {
+                error "SoftConsole CDT '.cproject' file not found in '$projAbsDir'."
+            }
+
+            set cdtProjName [ReadCdtProjectName $projAbsDir]
+            set cfgList     [CfgGet $entry {configs} {}]
+            set doClean     [expr {[string trim [CfgGet $entry {clean} 1]] ne "0"}]
+            set buildFlag   [expr {$doClean ? "-cleanBuild" : "-build"}]
+
+            if {$doClean && [file isdirectory $scWsDir]} {
+                file delete -force $scWsDir
+            }
+            file mkdir $scWsDir
+
+            set cdtArgs [list \
+                -nosplash \
+                -application org.eclipse.cdt.managedbuilder.core.headlessbuild \
+                -data $scWsDir \
+                -import $projAbsDir \
+            ]
+
+            if {[llength $cfgList] == 0 || ([llength $cfgList] == 1 && [string equal -nocase [lindex $cfgList 0] "all"])} {
+                lappend cdtArgs $buildFlag "all"
+                set targetDesc "all configurations"
+            } else {
+                foreach cfgName $cfgList {
+                    set cleanCfg [string trim $cfgName]
+                    if {$cleanCfg ne ""} {
+                        lappend cdtArgs $buildFlag "${cdtProjName}/${cleanCfg}"
+                    }
+                }
+                set targetDesc "configs: $cfgList"
+            }
+
+            INFO_MSG "Building SoftConsole project '$cdtProjName' ($targetDesc) from $projAbsDir ..."
+            DEBUG_MSG $DebugThisScript "exec -- $eclipseExe $cdtArgs"
+
+            set t0 [SafeMillis]
+            set exitFailed [catch {exec -- $eclipseExe {*}$cdtArgs 2>@1} buildOut buildOpts]
+            set elapsedSec [format "%.2f" [expr {([SafeMillis] - $t0) / 1000.0}]]
+
+            foreach outLine [split $buildOut "\n"] {
+                set trimLine [string trimright $outLine "\r"]
+                if {$trimLine ne ""} {
+                    DEBUG_MSG $DebugThisScript "\[SC\] $trimLine"
+                }
+            }
+
+            set hasMakeErr [regexp {(?m)(?:make(?:\[\d+\])?:\s*\*\*\*|Build Failed|Error: Program "[^"]+" not found in PATH|collect2(?:\.exe)?: error:)} $buildOut]
+            if {$exitFailed || $hasMakeErr} {
+                ERR_MSG "Headless SoftConsole build output for '$cdtProjName':\n$buildOut"
+                error "Headless SoftConsole build failed for project '$cdtProjName' (after ${elapsedSec}s)."
+            }
+
+            if {[llength $cfgList] > 0 && !([llength $cfgList] == 1 && [string equal -nocase [lindex $cfgList 0] "all"])} {
+                foreach cfgName $cfgList {
+                    set cleanCfg [string trim $cfgName]
+                    if {$cleanCfg eq ""} { continue }
+                    set cfgOutDir [file join $projAbsDir $cleanCfg]
+                    set bins [glob -nocomplain -directory $cfgOutDir *.elf *.hex *.bin *.a]
+                    if {[llength $bins] == 0} {
+                        ERR_MSG "Headless SoftConsole build output for '$cdtProjName':\n$buildOut"
+                        error "SoftConsole configuration '${cdtProjName}/${cleanCfg}' produced no binary artifacts (.elf/.hex/.bin/.a) in '$cfgOutDir'."
+                    }
+                    INFO_MSG "Verified SoftConsole output (${cdtProjName}/${cleanCfg}): [join [lmap b $bins {file tail $b}] {, }]"
+                }
+            }
+
+            foreach artSpec [CfgGet $entry {artifacts} {}] {
+                set artSrcRel [string trim [CfgGet $artSpec {src} ""]]
+                set artDstRel [string trim [CfgGet $artSpec {dst} ""]]
+                if {$artSrcRel eq "" || $artDstRel eq ""} {
+                    error "Each entry in softconsole.projects.artifacts must specify non-empty 'src' and 'dst'."
+                }
+                set artSrcAbs [expr {[file pathtype $artSrcRel] eq "relative"
+                    ? [file normalize [file join $projAbsDir $artSrcRel]]
+                    : [file normalize $artSrcRel]}]
+                set artDstAbs [expr {[file pathtype $artDstRel] eq "relative"
+                    ? [file normalize [file join $iResourceDir $artDstRel]]
+                    : [file normalize $artDstRel]}]
+                if {![file isfile $artSrcAbs]} {
+                    error "Configured SoftConsole artifact '$artSrcAbs' does not exist after build."
+                }
+                file mkdir [file dirname $artDstAbs]
+                file copy -force $artSrcAbs $artDstAbs
+                INFO_MSG "Copied firmware artifact: [file tail $artSrcAbs] -> $artDstAbs"
+            }
+
+            INFO_MSG "Completed headless SoftConsole build for '$cdtProjName' in ${elapsedSec}s"
+        }
+    } finally {
+        cd $iMainScriptFolder
+        if {$hadScEnv} {
+            set ::env(SC_INSTALL_DIR) $oldScEnv
+        } else {
+            catch {unset ::env(SC_INSTALL_DIR)}
+        }
+        if {$hadJavaEnv} {
+            set ::env(JAVA_HOME) $oldJavaEnv
+        } else {
+            catch {unset ::env(JAVA_HOME)}
+        }
+        set ::env(PATH) $oldPathEnv
+    }
+    return 1
 }
 
 package provide LiberoUtils $::LiberoUtils::version

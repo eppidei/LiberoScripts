@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# run_build.sh — Turnkey Headless CLI Builder (Libero SoC + SoftConsole)
+# ==============================================================================
+set -uo pipefail
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    cat <<EOF
+
+Usage:
+  $(basename "$0") [LiberoProject.tcl CLI args...]
+
+Examples:
+  $(basename "$0")                         Run full flow defined in src/BuildCfg.tcl
+  $(basename "$0") SKIP_BUILD SKIP_PROG    Create Libero project, sync ext_repos & build SoftConsole
+  $(basename "$0") ONLY_SC                 Build SoftConsole firmware projects headlessly only
+  $(basename "$0") SKIP_SC                 Run FPGA flow only (skip SoftConsole build)
+  $(basename "$0") UPDATE_EXT_REPOS        Pull latest updates for ext_repos before building
+
+EOF
+    exit 0
+fi
+
+SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPTS_DIR/.." && pwd)"
+PROJECT_TCL="$SCRIPTS_DIR/LiberoProject.tcl"
+
+if [[ ! -f "$PROJECT_TCL" ]]; then
+    echo "[ERROR] LiberoProject.tcl not found at \"$PROJECT_TCL\"." >&2
+    exit 1
+fi
+
+RESOLVED_LIBERO="${LIBERO_EXE:-}"
+if [[ -z "$RESOLVED_LIBERO" && -n "${ACTEL_SW_DIR:-}" ]]; then
+    [[ -x "$ACTEL_SW_DIR/bin/libero" ]] && RESOLVED_LIBERO="$ACTEL_SW_DIR/bin/libero"
+fi
+if [[ -z "$RESOLVED_LIBERO" ]] && command -v libero >/dev/null 2>&1; then
+    RESOLVED_LIBERO="$(command -v libero)"
+fi
+if [[ -z "$RESOLVED_LIBERO" ]]; then
+    for cand in /usr/local/microchip/Libero_SoC_*/Libero/bin/libero /opt/microchip/Libero_SoC_*/Libero/bin/libero; do
+        [[ -x "$cand" ]] && RESOLVED_LIBERO="$cand"
+    done
+fi
+
+if [[ -z "$RESOLVED_LIBERO" || ! -x "$RESOLVED_LIBERO" ]]; then
+    echo "[ERROR] Could not locate Microchip Libero SoC ('libero'). Set LIBERO_EXE and retry." >&2
+    exit 1
+fi
+
+mkdir -p "$REPO_ROOT/build"
+BATCH_LOG="$REPO_ROOT/build/libero_cli_batch.log"
+rm -f "$BATCH_LOG"
+
+CLI_ARGS="$*"
+echo "======================================================================"
+echo " Libero CLI   : $RESOLVED_LIBERO"
+echo " Project Root : $REPO_ROOT"
+echo " Entry Script : $PROJECT_TCL"
+echo " Script Args  : ${CLI_ARGS:-(none - executing full src/BuildCfg.tcl flow)}"
+echo " Batch Log    : $BATCH_LOG"
+echo "======================================================================"
+
+pushd "$SCRIPTS_DIR" >/dev/null || exit 1
+if [[ -n "$CLI_ARGS" ]]; then
+    "$RESOLVED_LIBERO" "SCRIPT:$PROJECT_TCL" "SCRIPT_ARGS:$CLI_ARGS" "LOGFILE:$BATCH_LOG"
+else
+    "$RESOLVED_LIBERO" "SCRIPT:$PROJECT_TCL" "LOGFILE:$BATCH_LOG"
+fi
+RC=$?
+popd >/dev/null || true
+
+if [[ -f "$BATCH_LOG" ]]; then
+    echo ""
+    echo "--- Build Summary ($BATCH_LOG) ---"
+    grep -E "\[STAGE\]|Error:|Verified SoftConsole output|Added external repo|External repo" "$BATCH_LOG" || true
+    echo "----------------------------------------------------------------------"
+fi
+
+if [[ "$RC" -ne 0 ]] || ! grep -q "Build Flow Completed Successfully" "$BATCH_LOG" 2>/dev/null; then
+    echo "[FAIL] Headless build failed (rc=$RC). Inspect \"$BATCH_LOG\"." >&2
+    exit 1
+fi
+
+echo "[PASS] Headless build completed successfully."
+exit 0

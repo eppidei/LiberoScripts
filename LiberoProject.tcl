@@ -164,6 +164,27 @@ try {
     set ParamsDict [::LiberoUtils::CheckSpecificKit $ParamsDict $VariablesList]
     ::LiberoUtils::DEBUG_DICT $DebugThisScript $ParamsDict "ParamsDict_AfterKit"
 
+    if {"ONLY_SC" in $VariablesList} {
+        foreach _skipFlag {SKIP_PRJ SKIP_BUILD SKIP_PROG} {
+            if {$_skipFlag ni $VariablesList} {
+                lappend VariablesList $_skipFlag
+            }
+        }
+        unset -nocomplain _skipFlag
+        ::LiberoUtils::INFO_MSG "ONLY_SC flag detected; skipping FPGA project/build/prog stages to run headless SoftConsole build."
+    }
+
+    # EXTERNAL GIT REPOSITORIES SYNC (SUBTREE / SUBMODULE IN ext_repos/) #
+    if {"SKIP_EXT_REPOS" ni $VariablesList} {
+        ::LiberoUtils::LogStage "External Repositories Sync (ext_repos)"
+        ::LiberoUtils::SyncExtRepos $CfgDict $local_dir $resource_folder_abs_path $VariablesList
+    } else {
+        ::LiberoUtils::INFO_MSG "SKIP_EXT_REPOS flag detected; skipping external repositories sync."
+    }
+
+    set scBuildDone 0
+    set scRunStage  [string tolower [string trim [::LiberoUtils::CfgGet $CfgDict {softconsole run_stage} "post_flow"]]]
+
     if {"SKIP_PRJ" ni $VariablesList} {
 
         # STAGE 3: PROJECT CREATION & SOC IMPORT #
@@ -214,6 +235,12 @@ try {
         # STAGE 7: SYNTHESIS, PLACE & ROUTE, AND TIMING VERIFICATION #
         ::LiberoUtils::LogStage "Build Execution (Synth / PlaceRoute / Timing)"
 
+        if {$scRunStage eq "pre_synth" && "SKIP_SC" ni $VariablesList} {
+            ::LiberoUtils::LogStage "Headless SoftConsole Build (pre_synth)"
+            ::LiberoUtils::BuildSoftConsole $CfgDict $local_dir $resource_folder_abs_path $build_dir 0
+            set scBuildDone 1
+        }
+
         ::LiberoUtils::SourceScript $CfgDict pre_synth $resource_folder_abs_path
 
         ::LiberoUtils::RunTool $CfgDict SYNTHESIZE
@@ -242,6 +269,12 @@ try {
         # STAGE 8: BITSTREAM & PROGRAMMING GENERATION #
         ::LiberoUtils::LogStage "Programming Data & Bitstream Generation"
 
+        if {$scRunStage eq "pre_prog_data" && !$scBuildDone && "SKIP_SC" ni $VariablesList} {
+            ::LiberoUtils::LogStage "Headless SoftConsole Build (pre_prog_data)"
+            ::LiberoUtils::BuildSoftConsole $CfgDict $local_dir $resource_folder_abs_path $build_dir 0
+            set scBuildDone 1
+        }
+
         ::LiberoUtils::RunTool $CfgDict GENERATEPROGRAMMINGDATA
 
         set state [get_tool_state -name {GENERATEPROGRAMMINGDATA}]
@@ -263,7 +296,23 @@ try {
         ::LiberoUtils::INFO_MSG "SKIP_PROG flag detected; skipping programming phase."
     }
 
-    save_project
+    if {!$scBuildDone} {
+        if {"SKIP_SC" in $VariablesList} {
+            ::LiberoUtils::INFO_MSG "SKIP_SC flag detected; skipping headless SoftConsole build."
+        } elseif {"ONLY_SC" in $VariablesList || [string trim [::LiberoUtils::CfgGet $CfgDict {softconsole enable} 0]] eq "1"} {
+            ::LiberoUtils::LogStage "Headless SoftConsole Firmware Build"
+            ::LiberoUtils::BuildSoftConsole $CfgDict $local_dir $resource_folder_abs_path $build_dir [expr {"ONLY_SC" in $VariablesList}]
+            set scBuildDone 1
+        }
+    }
+
+    if {"ONLY_SC" ni $VariablesList} {
+        if {"SKIP_PRJ" in $VariablesList} {
+            catch {save_project}
+        } else {
+            save_project
+        }
+    }
     ::LiberoUtils::FinalizeLogging
 
 } on error {errMsg errOpts} {
