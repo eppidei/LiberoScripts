@@ -31,6 +31,23 @@ if [[ ! -f "$PROJECT_TCL" ]]; then
 fi
 
 RESOLVED_LIBERO="${LIBERO_EXE:-${LIBERO_BIN:-}}"
+CFG_FILE=""
+[[ -f "$REPO_ROOT/src/BuildCfg.tcl" ]] && CFG_FILE="$REPO_ROOT/src/BuildCfg.tcl"
+[[ -z "$CFG_FILE" && -f "$REPO_ROOT/src/BuildCfg" ]] && CFG_FILE="$REPO_ROOT/src/BuildCfg"
+
+TARGET_VER=""
+if [[ -n "$CFG_FILE" ]]; then
+    TARGET_VER="$(sed -nE 's/^[[:space:]]*version_tested[[:space:]]+"?v?([0-9]+\.[0-9]+)"?[[:space:]]*$/\1/p' "$CFG_FILE" | head -n 1)"
+fi
+if [[ -z "$RESOLVED_LIBERO" && -n "$TARGET_VER" ]]; then
+    for base in /usr/local/microchip /opt/microchip; do
+        for dir in "Libero_SoC_${TARGET_VER}" "Libero_SoC_v${TARGET_VER}"; do
+            for sub in "Libero_SoC/bin/libero" "Libero/bin/libero" "bin/libero"; do
+                [[ -z "$RESOLVED_LIBERO" && -x "$base/$dir/$sub" ]] && RESOLVED_LIBERO="$base/$dir/$sub"
+            done
+        done
+    done
+fi
 if [[ -z "$RESOLVED_LIBERO" && -n "${ACTEL_SW_DIR:-}" ]]; then
     [[ -x "$ACTEL_SW_DIR/bin/libero" ]] && RESOLVED_LIBERO="$ACTEL_SW_DIR/bin/libero"
 fi
@@ -38,9 +55,9 @@ if [[ -z "$RESOLVED_LIBERO" ]] && command -v libero >/dev/null 2>&1; then
     RESOLVED_LIBERO="$(command -v libero)"
 fi
 if [[ -z "$RESOLVED_LIBERO" ]]; then
-    for cand in /usr/local/microchip/Libero_SoC_*/Libero/bin/libero /opt/microchip/Libero_SoC_*/Libero/bin/libero; do
-        [[ -x "$cand" ]] && RESOLVED_LIBERO="$cand"
-    done
+    while IFS= read -r cand; do
+        [[ -x "$cand" ]] && { RESOLVED_LIBERO="$cand"; break; }
+    done < <(ls -1d /usr/local/microchip/Libero_SoC_*/Libero*/bin/libero /opt/microchip/Libero_SoC_*/Libero*/bin/libero 2>/dev/null | sort -V -r)
 fi
 
 if [[ -z "$RESOLVED_LIBERO" || ! -x "$RESOLVED_LIBERO" ]]; then

@@ -27,10 +27,40 @@ if not exist "!PROJECT_TCL!" (
     exit /b 1
 )
 
-REM 1. Locate libero.exe (LIBERO_EXE / LIBERO_BIN -> ACTEL_SW_DIR -> C:\Microchip\Libero_SoC_*)
+REM 1. Locate libero.exe (LIBERO_EXE / LIBERO_BIN -> BuildCfg version_tested -> ACTEL_SW_DIR -> newest C:\Microchip\Libero_SoC_*)
 set "RESOLVED_LIBERO="
 if defined LIBERO_EXE if exist "!LIBERO_EXE!" set "RESOLVED_LIBERO=!LIBERO_EXE!"
 if not defined RESOLVED_LIBERO if defined LIBERO_BIN if exist "!LIBERO_BIN!" set "RESOLVED_LIBERO=!LIBERO_BIN!"
+
+set "CFG_FILE="
+if exist "!REPO_ROOT!\src\BuildCfg.tcl" set "CFG_FILE=!REPO_ROOT!\src\BuildCfg.tcl"
+if not defined CFG_FILE if exist "!REPO_ROOT!\src\BuildCfg" set "CFG_FILE=!REPO_ROOT!\src\BuildCfg"
+
+set "TARGET_VER="
+if defined CFG_FILE (
+    for /f "tokens=1,2" %%A in ('findstr /r /c:"^[ 	]*version_tested[ 	]" "!CFG_FILE!" 2^>nul') do (
+        if /i "%%A"=="version_tested" (
+            set "RAW_VER=%%~B"
+            if defined RAW_VER (
+                if /i "!RAW_VER:~0,1!"=="v" set "RAW_VER=!RAW_VER:~1!"
+                set "TARGET_VER=!RAW_VER!"
+            )
+        )
+    )
+)
+
+if not defined RESOLVED_LIBERO if defined TARGET_VER (
+    for %%B in ("C:\Microchip" "C:\Microsemi") do (
+        for %%P in ("Libero_SoC_!TARGET_VER!" "Libero_SoC_v!TARGET_VER!") do (
+            if not defined RESOLVED_LIBERO if exist "%%~B\%%~P\Libero_SoC\Designer\bin\libero.exe" (
+                set "RESOLVED_LIBERO=%%~B\%%~P\Libero_SoC\Designer\bin\libero.exe"
+            )
+            if not defined RESOLVED_LIBERO if exist "%%~B\%%~P\Designer\bin\libero.exe" (
+                set "RESOLVED_LIBERO=%%~B\%%~P\Designer\bin\libero.exe"
+            )
+        )
+    )
+)
 
 if not defined RESOLVED_LIBERO if defined ACTEL_SW_DIR (
     if exist "!ACTEL_SW_DIR!\bin\libero.exe" set "RESOLVED_LIBERO=!ACTEL_SW_DIR!\bin\libero.exe"
@@ -38,14 +68,22 @@ if not defined RESOLVED_LIBERO if defined ACTEL_SW_DIR (
 )
 
 if not defined RESOLVED_LIBERO (
+    set "BEST_VER="
     for %%B in ("C:\Microchip" "C:\Microsemi") do (
         if exist "%%~B" (
-            for /f "delims=" %%D in ('dir /b /ad /o-n "%%~B\Libero_SoC*" 2^>nul') do (
-                if not defined RESOLVED_LIBERO if exist "%%~B\%%D\Libero_SoC\Designer\bin\libero.exe" (
-                    set "RESOLVED_LIBERO=%%~B\%%D\Libero_SoC\Designer\bin\libero.exe"
-                )
-                if not defined RESOLVED_LIBERO if exist "%%~B\%%D\Designer\bin\libero.exe" (
-                    set "RESOLVED_LIBERO=%%~B\%%D\Designer\bin\libero.exe"
+            for /f "delims=" %%D in ('dir /b /ad "%%~B\Libero_SoC*" 2^>nul') do (
+                set "CAND_EXE="
+                if exist "%%~B\%%D\Libero_SoC\Designer\bin\libero.exe" set "CAND_EXE=%%~B\%%D\Libero_SoC\Designer\bin\libero.exe"
+                if not defined CAND_EXE if exist "%%~B\%%D\Designer\bin\libero.exe" set "CAND_EXE=%%~B\%%D\Designer\bin\libero.exe"
+                if defined CAND_EXE (
+                    set "VER_KEY=%%D"
+                    set "VER_KEY=!VER_KEY:Libero_SoC_=!"
+                    set "VER_KEY=!VER_KEY:Libero_SoC=!"
+                    if /i "!VER_KEY:~0,1!"=="v" set "VER_KEY=!VER_KEY:~1!"
+                    if "!VER_KEY!" GTR "!BEST_VER!" (
+                        set "BEST_VER=!VER_KEY!"
+                        set "RESOLVED_LIBERO=!CAND_EXE!"
+                    )
                 )
             )
         )
