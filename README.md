@@ -265,6 +265,7 @@ By passing `SKIP_*` flags against an already-open Libero project, you can jump s
 
 | Argument / Flag | Status | Description |
 | :--- | :--- | :--- |
+| `cfg:<BuildCfgFile>` | Active | Selects an alternate `BuildCfg` file in `src/` (e.g., `cfg:BuildCfg_mpf300_video.tcl` or `cfg:BuildCfg_mpfs250_video`; aliases `config:` and `buildcfg:`), leaving `src/BuildCfg.tcl` as default. |
 | `SKIP_PRJ` | Active | Skips `new_project`, hierarchy sourcing, and constraints—runs build/prog on the currently open project. |
 | `SKIP_BUILD` | Active | Skips `SYNTHESIZE`, `PLACEROUTE`, and `VERIFYTIMING`. |
 | `SKIP_PROG` | Active | Skips programming data, client initialization, bitstream, and SPI flash image generation. |

@@ -885,10 +885,12 @@ proc ::LiberoUtils::DefaultConfig {} {
             vars       {}
         }
         project {
-            name           ""
-            top_level      ""
-            vault_location ""
-            version_tested ""
+            name            ""
+            top_level       ""
+            only_active_top 0
+            recursive_tops  {}
+            vault_location  ""
+            version_tested  ""
         }
         device {
             family                  ""
@@ -1074,25 +1076,63 @@ proc ::LiberoUtils::MergeWithSchema {schemaDict userDict {prefixPath {}}} {
     return $merged
 }
 
+proc ::LiberoUtils::ExtractCliConfigFile {{defaultCfg "BuildCfg"}} {
+    set selected $defaultCfg
+    if {[info exists ::argc] && $::argc > 0 && [info exists ::argv]} {
+        foreach arg $::argv {
+            set cIdx [string first ":" $arg]
+            if {$cIdx > 0} {
+                set parName [string range $arg 0 [expr {$cIdx - 1}]]
+                set parVal  [string trim [string range $arg [expr {$cIdx + 1}] end] " \t\x22"]
+                if {[string tolower $parName] in {"cfg" "config" "buildcfg"}} {
+                    if {$parVal eq ""} {
+                        error "CLI parameter '$parName:' requires a non-empty BuildCfg file name or path."
+                    }
+                    set selected $parVal
+                }
+            }
+        }
+    }
+    return $selected
+}
+
+proc ::LiberoUtils::ResolveConfigFilePath {cfg_file src_dir} {
+    set cleanCfg [string map {"\\" "/"} [string trim $cfg_file " \t\x22"]]
+    set bases {}
+    if {[file pathtype $cleanCfg] ne "relative"} {
+        lappend bases [file normalize $cleanCfg]
+    } else {
+        lappend bases [file normalize [file join $src_dir $cleanCfg]]
+        lappend bases [file normalize [file join $src_dir .. $cleanCfg]]
+    }
+
+    set tried {}
+    foreach base $bases {
+        set variants [list $base]
+        if {[file extension $base] eq ""} {
+            lappend variants "${base}.tcl"
+        } elseif {[string equal -nocase [file extension $base] ".tcl"]} {
+            lappend variants [file rootname $base]
+        }
+        foreach cand $variants {
+            lappend tried $cand
+            if {[file isfile $cand]} {
+                return [string map {"\\" "/"} [file normalize $cand]]
+            }
+        }
+    }
+    error "Configuration file '$cfg_file' not found (checked: [join $tried {, }])."
+}
+
 proc ::LiberoUtils::LoadConfiguration {cfg_file {src_dir "../src"}} {
     global DebugThisScript
     global mylog
     variable logInitialized
 
     set logInitialized 0
-    set cfg_path [file normalize [file join $src_dir $cfg_file]]
-    if {![file exists $cfg_path]} {
-        if {[file extension $cfg_path] eq "" && [file exists "${cfg_path}.tcl"]} {
-            set cfg_path "${cfg_path}.tcl"
-        } elseif {[file extension $cfg_path] eq ".tcl" && [file exists [file rootname $cfg_path]]} {
-            set cfg_path [file rootname $cfg_path]
-        }
-    }
+    set cfg_path [ResolveConfigFilePath $cfg_file $src_dir]
     EnterProc $cfg_path
-
-    if {![file exists $cfg_path]} {
-        error "Configuration file not found: $cfg_path"
-    }
+    INFO_MSG "Loading configuration file: $cfg_path"
 
     set fd [open $cfg_path r]
     set rawText [read $fd 1048576]
@@ -1839,8 +1879,9 @@ proc ::LiberoUtils::DownloadCores {iCore2Download} {
 
 proc ::LiberoUtils::PrintHelp {} {
     EnterProc
-    INFO_MSG "Valid CLI Params (case-insensitive): family, die, package, speed, voltage, range, top, constraints_mode"
+    INFO_MSG "Valid CLI Params (case-insensitive): cfg (or buildcfg/config), family, die, package, speed, voltage, range, top, constraints_mode"
     INFO_MSG "Valid CLI Flags  : SKIP_PRJ, SKIP_BUILD, SKIP_PROG, SKIP_EXT_REPOS, UPDATE_EXT_REPOS, SKIP_SC, ONLY_SC, ICICLE_KIT, KIT300T, SPLASHKIT"
+    INFO_MSG "Example (Config) -> cfg:BuildCfg_mpf300_video.tcl"
     INFO_MSG "Example (Synth)  -> family:PolarFire die:MPF300T package:FCVG484 constraints_mode:link"
     INFO_MSG "Example (TB Top) -> top:CAM_TOP_TB SKIP_BUILD SKIP_PROG"
     INFO_MSG "Example (FW Only)-> ONLY_SC"
@@ -1860,9 +1901,17 @@ proc ::LiberoUtils::ParseArguments {} {
     if {$::argc > 0} {
         DEBUG_MSG $DebugThisScript "argc=$::argc argv=$::argv"
         foreach arg $::argv {
-            if {[string match "*:*" $arg]} {
-                lassign [split $arg ":"] parName parVal
+            set cIdx [string first ":" $arg]
+            if {$cIdx > 0} {
+                set parName [string range $arg 0 [expr {$cIdx - 1}]]
+                set parVal  [string range $arg [expr {$cIdx + 1}] end]
                 switch -nocase -- $parName {
+                    "cfg"         -
+                    "config"      -
+                    "buildcfg"    {
+                        dict set paramsDict cfg [string trim $parVal]
+                        INFO_MSG "CLI override CFG = [string trim $parVal]"
+                    }
                     "family"      { dict set paramsDict family $parVal;      set hasDeviceOverride 1; INFO_MSG "CLI override FAMILY_ID = $parVal" }
                     "die"         { dict set paramsDict die $parVal;         set hasDeviceOverride 1; INFO_MSG "CLI override DIE_ID = $parVal" }
                     "package"     { dict set paramsDict package $parVal;     set hasDeviceOverride 1; INFO_MSG "CLI override PACKAGE_ID = $parVal" }
@@ -2040,7 +2089,7 @@ proc ::LiberoUtils::CreateNewProject {iParamsDict iPRJPATH iCfgDict} {
 # HIERARCHY SOURCING & MULTI-TOP SELECTION (SYNTHESIS + TESTBENCH TOPS)
 # ==============================================================================
 
-proc ::LiberoUtils::SourceRecursiveTcl {iMainScriptFolder iSrcFilesFolder} {
+proc ::LiberoUtils::SourceRecursiveTcl {iMainScriptFolder iSrcFilesFolder {iCfgDict {}} {iParamsDict {}}} {
     global DebugThisScript
     variable currentTop
     variable deduplicatedSkipCount
@@ -2048,6 +2097,13 @@ proc ::LiberoUtils::SourceRecursiveTcl {iMainScriptFolder iSrcFilesFolder} {
 
     set skipsBefore $deduplicatedSkipCount
     set topLevelList {}
+
+    set onlyActive   [expr {[string trim [CfgGet $iCfgDict {project only_active_top} 0]] eq "1"}]
+    set explicitTops [CfgGet $iCfgDict {project recursive_tops} {}]
+    set cliTop       [expr {[dict exists $iParamsDict top] ? [string trim [dict get $iParamsDict top]] : ""}]
+    set cfgTop       [string trim [CfgGet $iCfgDict {project top_level} ""]]
+    set desiredTop   [expr {$cliTop ne "" ? $cliTop : $cfgTop}]
+
     cd $iSrcFilesFolder
     try {
         set tclList [lsort [glob -nocomplain *.tcl]]
@@ -2056,8 +2112,31 @@ proc ::LiberoUtils::SourceRecursiveTcl {iMainScriptFolder iSrcFilesFolder} {
             error "No .tcl files available in $iSrcFilesFolder; please export your hierarchical *_recursive.tcl script(s) there."
         }
 
+        set allowedTops {}
+        if {$onlyActive && $desiredTop ne ""} {
+            set allowedTops [list $desiredTop]
+            INFO_MSG "project.only_active_top=1: restricting recursive Tcl sourcing to active top '$desiredTop'"
+        } elseif {[llength $explicitTops] > 0} {
+            foreach t $explicitTops {
+                set tt [string trim $t]
+                if {$tt ne "" && $tt ni $allowedTops} {
+                    lappend allowedTops $tt
+                }
+            }
+            if {$cliTop ne "" && $cliTop ni $allowedTops} {
+                lappend allowedTops $cliTop
+            }
+            INFO_MSG "project.recursive_tops configured: restricting recursive Tcl sourcing to '$allowedTops'"
+        }
+
+        set allDiscoveredTops {}
         foreach s $tclList {
             if {[regexp {^(.+)_recursive\.tcl$} $s -> topName]} {
+                lappend allDiscoveredTops $topName
+                if {[llength $allowedTops] > 0 && $topName ni $allowedTops} {
+                    DEBUG_MSG $DebugThisScript "Skipping non-selected recursive Tcl: $s (top: $topName)"
+                    continue
+                }
                 INFO_MSG "Sourcing hierarchical Tcl: $s (top module: $topName)"
                 set currentTop $s
                 source $s
@@ -2067,6 +2146,9 @@ proc ::LiberoUtils::SourceRecursiveTcl {iMainScriptFolder iSrcFilesFolder} {
         }
 
         if {[llength $topLevelList] == 0} {
+            if {[llength $allowedTops] > 0} {
+                error "Requested top-level script(s) ($allowedTops) not found among *_recursive.tcl in $iSrcFilesFolder (available: $allDiscoveredTops)"
+            }
             error "No *_recursive.tcl script found in $iSrcFilesFolder (files present: $tclList)"
         }
 
@@ -2678,6 +2760,34 @@ proc ::LiberoUtils::PullHssSubtree {iCfgDict iMainScriptFolder iResourceDir} {
 # EXTERNAL GIT REPOSITORIES (SUBTREE / SUBMODULE IN ext_repos/)
 # ==============================================================================
 
+proc ::LiberoUtils::ResolveRemoteGitCommit {name url targetSpec {branchHint ""}} {
+    global DebugThisScript
+
+    set spec [expr {$targetSpec ne "" ? $targetSpec : "HEAD"}]
+    if {![catch {exec -ignorestderr -- git fetch --no-tags $url $spec} fetchOut]} {
+        if {![catch {exec git rev-parse --verify "FETCH_HEAD^{commit}"} shaOut]} {
+            return [string trim $shaOut]
+        }
+    } else {
+        DEBUG_MSG $DebugThisScript "Direct 'git fetch $url $spec' note for '$name': $fetchOut; falling back to branch/full fetch."
+    }
+
+    if {$branchHint ne "" && $branchHint ne $spec} {
+        catch {exec -ignorestderr -- git fetch --no-tags $url $branchHint}
+        if {![catch {exec git rev-parse --verify "${spec}^{commit}"} shaOut]} {
+            return [string trim $shaOut]
+        }
+    }
+
+    if {[catch {exec -ignorestderr -- git fetch --tags $url} fullFetchErr]} {
+        error "Failed fetching external repo '$name' from '$url': $fullFetchErr"
+    }
+    if {[catch {exec git rev-parse --verify "${spec}^{commit}"} shaOut]} {
+        error "Could not resolve commit/ref '$spec' in external repo '$name' ($url): $shaOut"
+    }
+    return [string trim $shaOut]
+}
+
 proc ::LiberoUtils::SyncExtRepos {iCfgDict iMainScriptFolder iResourceDir {iVariablesList {}}} {
     global DebugThisScript
     EnterProc
@@ -2713,12 +2823,14 @@ proc ::LiberoUtils::SyncExtRepos {iCfgDict iMainScriptFolder iResourceDir {iVari
     cd $repoRoot
     try {
         foreach entry $repoEntries {
-            set name [string trim [CfgGet $entry {name} ""] "/\\ "]
-            set url  [string trim [CfgGet $entry {url}  ""]]
-            set ref  [string trim [CfgGet $entry {ref}  ""]]
-            set mode [string tolower [string trim [CfgGet $entry {mode} $defMode]]]
+            set name      [string trim [CfgGet $entry {name}   ""] "/\\ "]
+            set url       [string trim [CfgGet $entry {url}    ""]]
+            set ref       [string trim [CfgGet $entry {ref}    ""]]
+            set commitPin [string trim [CfgGet $entry {commit} ""]]
+            set mode      [string tolower [string trim [CfgGet $entry {mode} $defMode]]]
             set squashVal [string trim [CfgGet $entry {squash} 1]]
             set doSquash  [expr {$squashVal eq "0" ? 0 : 1}]
+            set targetSpec [expr {$commitPin ne "" ? $commitPin : ($ref ne "" ? $ref : "HEAD")}]
 
             if {$name eq "" || $url eq ""} {
                 error "Malformed entry in ext_repos.repos: both 'name' and 'url' must be non-empty ('$entry')."
@@ -2737,9 +2849,6 @@ proc ::LiberoUtils::SyncExtRepos {iCfgDict iMainScriptFolder iResourceDir {iVari
             }
 
             if {$mode eq "subtree"} {
-                if {$ref eq ""} {
-                    set ref "HEAD"
-                }
                 if {!$isPopulated} {
                     if {[file isdirectory $targetAbs]} {
                         file delete -force $targetAbs
@@ -2750,34 +2859,40 @@ proc ::LiberoUtils::SyncExtRepos {iCfgDict iMainScriptFolder iResourceDir {iVari
                     if {[string trim $trackedDirty] ne ""} {
                         error "Cannot run initial 'git subtree add' for '$relPrefix' because tracked files have uncommitted changes:\n$trackedDirty\nCommit or stash tracked changes first (or pass SKIP_EXT_REPOS)."
                     }
-                    set cmd [list git subtree add --prefix=$relPrefix $url $ref]
+                    INFO_MSG "Fetching external repo '$name' via git subtree ($url @ $targetSpec) -> $relPrefix ..."
+                    set resolvedSha [ResolveRemoteGitCommit $name $url $targetSpec $ref]
+                    set shortSha    [string range $resolvedSha 0 11]
+                    set cmd [list git subtree add --prefix=$relPrefix $resolvedSha]
                     if {$doSquash} {
                         lappend cmd --squash
                     }
-                    INFO_MSG "Fetching external repo '$name' via git subtree ($url @ $ref) -> $relPrefix ..."
+                    lappend cmd -m "Add external repo '$name' ($shortSha) into $relPrefix"
                     if {[catch {exec -ignorestderr -- {*}$cmd} subOut subOpts]} {
                         DEBUG_MSG $DebugThisScript "git subtree add error: $subOpts | $subOut"
-                        error "git subtree add failed for '$name' ($url @ $ref): $subOut"
+                        error "git subtree add failed for '$name' ($url @ $targetSpec -> $resolvedSha): $subOut"
                     }
-                    INFO_MSG "Added external repo '$name' into $relPrefix"
+                    INFO_MSG "Added external repo '$name' ($shortSha) into $relPrefix"
                 } elseif {$doUpdate} {
                     if {[catch {exec git status --porcelain -uno 2>@1} trackedDirty]} {
                         error "Failed checking git status in '$repoRoot': $trackedDirty"
                     }
                     if {[string trim $trackedDirty] ne ""} {
-                        error "Cannot run 'git subtree pull' for '$relPrefix' while tracked files have uncommitted changes:\n$trackedDirty"
+                        error "Cannot run 'git subtree merge' for '$relPrefix' while tracked files have uncommitted changes:\n$trackedDirty"
                     }
-                    set cmd [list git subtree pull --prefix=$relPrefix $url $ref]
+                    INFO_MSG "Updating external repo '$name' via git subtree ($url @ $targetSpec) -> $relPrefix ..."
+                    set resolvedSha [ResolveRemoteGitCommit $name $url $targetSpec $ref]
+                    set shortSha    [string range $resolvedSha 0 11]
+                    set cmd [list git subtree merge --prefix=$relPrefix $resolvedSha]
                     if {$doSquash} {
                         lappend cmd --squash
                     }
-                    INFO_MSG "Updating external repo '$name' via git subtree ($url @ $ref) -> $relPrefix ..."
+                    lappend cmd -m "Update external repo '$name' ($shortSha) in $relPrefix"
                     if {[catch {exec -ignorestderr -- {*}$cmd} subOut subOpts]} {
-                        error "git subtree pull failed for '$name' ($url @ $ref): $subOut"
+                        error "git subtree merge failed for '$name' ($url @ $targetSpec -> $resolvedSha): $subOut"
                     }
-                    INFO_MSG "Updated external repo '$name' in $relPrefix"
+                    INFO_MSG "Updated external repo '$name' ($shortSha) in $relPrefix"
                 } else {
-                    INFO_MSG "External repo '$name' already present at $relPrefix (pass UPDATE_EXT_REPOS to update)"
+                    INFO_MSG "External repo '$name' already present at $relPrefix (pinned ref: $targetSpec; pass UPDATE_EXT_REPOS to sync)"
                 }
             } elseif {$mode eq "submodule"} {
                 if {!$isPopulated} {
@@ -2805,22 +2920,22 @@ proc ::LiberoUtils::SyncExtRepos {iCfgDict iMainScriptFolder iResourceDir {iVari
                             error "git submodule add failed for '$name' ($url): $smOut"
                         }
                     }
-                    if {$ref ne "" && $ref ne "HEAD"} {
-                        INFO_MSG "Checking out ref '$ref' in submodule $relPrefix ..."
-                        if {[catch {exec -ignorestderr -- git -C $targetAbs checkout $ref} coOut]} {
+                    if {$targetSpec ne "" && $targetSpec ne "HEAD"} {
+                        INFO_MSG "Checking out '$targetSpec' in submodule $relPrefix ..."
+                        if {[catch {exec -ignorestderr -- git -C $targetAbs checkout $targetSpec} coOut]} {
                             catch {exec -ignorestderr -- git -C $targetAbs fetch --all --tags}
-                            if {[catch {exec -ignorestderr -- git -C $targetAbs checkout $ref} coOut2]} {
-                                error "Failed checking out ref '$ref' in submodule '$relPrefix': $coOut2"
+                            if {[catch {exec -ignorestderr -- git -C $targetAbs checkout $targetSpec} coOut2]} {
+                                error "Failed checking out '$targetSpec' in submodule '$relPrefix': $coOut2"
                             }
                         }
                     }
                     INFO_MSG "Initialized external repo '$name' via git submodule at $relPrefix"
                 } elseif {$doUpdate} {
-                    INFO_MSG "Updating git submodule '$name' ($relPrefix) ..."
+                    INFO_MSG "Updating git submodule '$name' ($relPrefix -> $targetSpec) ..."
                     catch {exec -ignorestderr -- git -C $targetAbs fetch --all --tags}
-                    if {$ref ne "" && $ref ne "HEAD"} {
-                        if {[catch {exec -ignorestderr -- git -C $targetAbs checkout $ref} coOut]} {
-                            error "Failed checking out ref '$ref' in submodule '$relPrefix': $coOut"
+                    if {$targetSpec ne "" && $targetSpec ne "HEAD"} {
+                        if {[catch {exec -ignorestderr -- git -C $targetAbs checkout $targetSpec} coOut]} {
+                            error "Failed checking out '$targetSpec' in submodule '$relPrefix': $coOut"
                         }
                     } else {
                         if {[catch {exec -ignorestderr -- git submodule update --remote --recursive -- $relPrefix} smOut]} {
@@ -2829,7 +2944,7 @@ proc ::LiberoUtils::SyncExtRepos {iCfgDict iMainScriptFolder iResourceDir {iVari
                     }
                     INFO_MSG "Updated external repo '$name' in $relPrefix"
                 } else {
-                    INFO_MSG "External repo '$name' already present at $relPrefix (pass UPDATE_EXT_REPOS to update)"
+                    INFO_MSG "External repo '$name' already present at $relPrefix (pinned ref: $targetSpec; pass UPDATE_EXT_REPOS to sync)"
                 }
             } else {
                 error "Unsupported ext_repos mode '$mode' for '$name'."

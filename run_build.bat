@@ -7,10 +7,11 @@ REM Runs the entire FPGA + External-Repos + Headless SoftConsole compilation
 REM from a standard Windows terminal without opening the Libero or SoftConsole GUI.
 REM
 REM Usage examples:
-REM   scripts\run_build.bat                         (Full flow configured in src/BuildCfg.tcl)
-REM   scripts\run_build.bat SKIP_BUILD SKIP_PROG    (Create project + ext_repos + build SoftConsole)
-REM   scripts\run_build.bat ONLY_SC                 (Rebuild SoftConsole firmware headlessly only)
-REM   scripts\run_build.bat SKIP_SC                 (Run Libero FPGA flow without SoftConsole)
+REM   scripts\run_build.bat                                (Full flow using default src/BuildCfg.tcl)
+REM   scripts\run_build.bat cfg:BuildCfg_mpf300_video.tcl  (Build using an alternate board/flavour BuildCfg)
+REM   scripts\run_build.bat SKIP_BUILD SKIP_PROG           (Create project + ext_repos + build SoftConsole)
+REM   scripts\run_build.bat ONLY_SC                        (Rebuild SoftConsole firmware headlessly only)
+REM   scripts\run_build.bat SKIP_SC                        (Run Libero FPGA flow without SoftConsole)
 REM ============================================================================
 
 if /i "%~1"=="-h"     goto :show_help
@@ -32,9 +33,26 @@ set "RESOLVED_LIBERO="
 if defined LIBERO_EXE if exist "!LIBERO_EXE!" set "RESOLVED_LIBERO=!LIBERO_EXE!"
 if not defined RESOLVED_LIBERO if defined LIBERO_BIN if exist "!LIBERO_BIN!" set "RESOLVED_LIBERO=!LIBERO_BIN!"
 
+set "REQ_CFG="
+for %%A in (%*) do (
+    set "ARG_TOK=%%~A"
+    if /i "!ARG_TOK:~0,4!"=="cfg:"      set "REQ_CFG=!ARG_TOK:~4!"
+    if /i "!ARG_TOK:~0,7!"=="config:"   set "REQ_CFG=!ARG_TOK:~7!"
+    if /i "!ARG_TOK:~0,9!"=="buildcfg:" set "REQ_CFG=!ARG_TOK:~9!"
+)
+
 set "CFG_FILE="
-if exist "!REPO_ROOT!\src\BuildCfg.tcl" set "CFG_FILE=!REPO_ROOT!\src\BuildCfg.tcl"
-if not defined CFG_FILE if exist "!REPO_ROOT!\src\BuildCfg" set "CFG_FILE=!REPO_ROOT!\src\BuildCfg"
+if defined REQ_CFG (
+    if exist "!REQ_CFG!" set "CFG_FILE=!REQ_CFG!"
+    if not defined CFG_FILE if exist "!REQ_CFG!.tcl" set "CFG_FILE=!REQ_CFG!.tcl"
+    if not defined CFG_FILE if exist "!REPO_ROOT!\src\!REQ_CFG!" set "CFG_FILE=!REPO_ROOT!\src\!REQ_CFG!"
+    if not defined CFG_FILE if exist "!REPO_ROOT!\src\!REQ_CFG!.tcl" set "CFG_FILE=!REPO_ROOT!\src\!REQ_CFG!.tcl"
+    if not defined CFG_FILE if exist "!REPO_ROOT!\!REQ_CFG!" set "CFG_FILE=!REPO_ROOT!\!REQ_CFG!"
+    if not defined CFG_FILE if exist "!REPO_ROOT!\!REQ_CFG!.tcl" set "CFG_FILE=!REPO_ROOT!\!REQ_CFG!.tcl"
+) else (
+    if exist "!REPO_ROOT!\src\BuildCfg.tcl" set "CFG_FILE=!REPO_ROOT!\src\BuildCfg.tcl"
+    if not defined CFG_FILE if exist "!REPO_ROOT!\src\BuildCfg" set "CFG_FILE=!REPO_ROOT!\src\BuildCfg"
+)
 
 set "TARGET_VER="
 if defined CFG_FILE (
@@ -111,6 +129,11 @@ echo ======================================================================
 echo  Libero CLI   : !RESOLVED_LIBERO!
 echo  Project Root : !REPO_ROOT!
 echo  Entry Script : !PROJECT_TCL_FWD!
+if defined CFG_FILE (
+    echo  BuildCfg     : !CFG_FILE!
+) else if defined REQ_CFG (
+    echo  BuildCfg     : !REQ_CFG!
+)
 if defined CLI_ARGS (
     echo  Script Args  : !CLI_ARGS!
 ) else (
@@ -158,10 +181,11 @@ echo Usage:
 echo   %~nx0 [LiberoProject.tcl CLI args...]
 echo.
 echo Examples:
-echo   %~nx0                         Run full flow defined in src/BuildCfg.tcl
-echo   %~nx0 SKIP_BUILD SKIP_PROG    Create Libero project, sync ext_repos ^& build SoftConsole
-echo   %~nx0 ONLY_SC                 Build SoftConsole firmware projects headlessly only
-echo   %~nx0 SKIP_SC                 Run FPGA flow only ^(skip SoftConsole build^)
-echo   %~nx0 UPDATE_EXT_REPOS        Pull latest updates for ext_repos before building
+echo   %~nx0                                  Run full flow defined in default src/BuildCfg.tcl
+echo   %~nx0 cfg:BuildCfg_mpf300_video.tcl    Run flow using an alternate board/flavour BuildCfg
+echo   %~nx0 SKIP_BUILD SKIP_PROG             Create Libero project, sync ext_repos ^& build SoftConsole
+echo   %~nx0 ONLY_SC                          Build SoftConsole firmware projects headlessly only
+echo   %~nx0 SKIP_SC                          Run FPGA flow only ^(skip SoftConsole build^)
+echo   %~nx0 UPDATE_EXT_REPOS                 Sync/update ext_repos before building
 echo.
 exit /b 0

@@ -139,8 +139,9 @@ try {
     ::LiberoUtils::LogStage "Workspace & Configuration Initialization"
     ::LiberoUtils::EnsureFolderStructure $resource_folder_abs_path
 
-    # READ DICT CONFIGURATION, INITIALIZE LOGGING & APPLY OS ENVIRONMENT VARIABLES #
-    set CfgDict [::LiberoUtils::LoadConfiguration $ConfigFileName $resource_folder_abs_path]
+    # READ DICT CONFIGURATION (DEFAULT BuildCfg OR CLI cfg:<file>), INITIALIZE LOGGING & APPLY OS ENV #
+    set EffectiveConfigFile [::LiberoUtils::ExtractCliConfigFile $ConfigFileName]
+    set CfgDict [::LiberoUtils::LoadConfiguration $EffectiveConfigFile $resource_folder_abs_path]
     ::LiberoUtils::InitLogging $CfgDict
     ::LiberoUtils::ApplyEnvironmentVars $CfgDict $local_dir
 
@@ -196,7 +197,7 @@ try {
 
         # STAGE 4: HIERARCHY SOURCING & TOP-LEVEL SELECTION (SYNTHESIS OR TESTBENCH TOPS) #
         ::LiberoUtils::LogStage "Design Hierarchy & Top-Level Setup"
-        set TopLevelList [::LiberoUtils::SourceRecursiveTcl $local_dir $resource_folder_abs_path]
+        set TopLevelList [::LiberoUtils::SourceRecursiveTcl $local_dir $resource_folder_abs_path $CfgDict $ParamsDict]
         ::LiberoUtils::DEBUG_MSG $DebugThisScript "Top Level list in main script: $TopLevelList"
 
         set ActualTop [::LiberoUtils::PickTopLevel $CfgDict $TopLevelList $ParamsDict]

@@ -58,13 +58,23 @@ project {
     # [MANDATORY IF MULTIPLE *_recursive.tcl EXIST] Active root module name
     # (e.g. "CAM_TOP" or a testbench top). Leave "" if only one *_recursive.tcl
     # exists in src/, or override at runtime via CLI 'top:<ModuleName>'.
-    top_level      ""
+    top_level       ""
+
+    # Optional multi-board / multi-family isolation flag (0 | 1):
+    #   0 = source all *_recursive.tcl files in src/ (useful when loading both
+    #       synthesis DUT and simulation testbench tops into one project).
+    #   1 = source ONLY <top_level>_recursive.tcl (recommended when src/ holds
+    #       multiple board/family SmartDesigns such as PolarFire + PolarFireSoC).
+    only_active_top 0
+
+    # Optional explicit list of top names whose <name>_recursive.tcl should be sourced
+    recursive_tops  {}
 
     # Optional custom MegaVault path; leave "" to keep Libero's default vault
-    vault_location ""
+    vault_location  ""
 
     # Optional Libero <major>.<minor> version check (e.g. "2025.1"); leave "" to skip
-    version_tested ""
+    version_tested  ""
 }
 
 # ------------------------------------------------------------------------------
@@ -154,11 +164,13 @@ ext_repos {
     # Default integration mode ("subtree" | "submodule"), overridable per repo entry
     default_mode "subtree"
 
-    # Optional list of external repositories to fetch automatically:
+    # Optional list of external repositories to fetch automatically.
+    # Pin 'commit' (or 'ref') to an exact tested 40-char commit SHA for reproducible builds:
     #   {
     #       name   "cv32e40x"
     #       url    "https://github.com/openhwfoundation/cv32e40x.git"
     #       ref    "master"
+    #       commit "d952cd63bc1b4eb58cd893c28ef8283c781e345e"
     #       mode   "subtree"
     #       squash 1
     #   }

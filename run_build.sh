@@ -11,8 +11,9 @@ Usage:
   $(basename "$0") [LiberoProject.tcl CLI args...]
 
 Examples:
-  $(basename "$0")                         Run full flow defined in src/BuildCfg.tcl
-  $(basename "$0") SKIP_BUILD SKIP_PROG    Create Libero project, sync ext_repos & build SoftConsole
+  $(basename "$0")                                  Run full flow defined in default src/BuildCfg.tcl
+  $(basename "$0") cfg:BuildCfg_mpf300_video.tcl    Run flow using an alternate board/flavour BuildCfg
+  $(basename "$0") SKIP_BUILD SKIP_PROG             Create Libero project, sync ext_repos & build SoftConsole
   $(basename "$0") ONLY_SC                 Build SoftConsole firmware projects headlessly only
   $(basename "$0") SKIP_SC                 Run FPGA flow only (skip SoftConsole build)
   $(basename "$0") UPDATE_EXT_REPOS        Pull latest updates for ext_repos before building
@@ -31,9 +32,24 @@ if [[ ! -f "$PROJECT_TCL" ]]; then
 fi
 
 RESOLVED_LIBERO="${LIBERO_EXE:-${LIBERO_BIN:-}}"
+REQ_CFG=""
+for arg in "$@"; do
+    case "${arg,,}" in
+        cfg:*)      REQ_CFG="${arg#*:}" ;;
+        config:*)   REQ_CFG="${arg#*:}" ;;
+        buildcfg:*) REQ_CFG="${arg#*:}" ;;
+    esac
+done
+
 CFG_FILE=""
-[[ -f "$REPO_ROOT/src/BuildCfg.tcl" ]] && CFG_FILE="$REPO_ROOT/src/BuildCfg.tcl"
-[[ -z "$CFG_FILE" && -f "$REPO_ROOT/src/BuildCfg" ]] && CFG_FILE="$REPO_ROOT/src/BuildCfg"
+if [[ -n "$REQ_CFG" ]]; then
+    for cand in "$REQ_CFG" "${REQ_CFG}.tcl" "$REPO_ROOT/src/$REQ_CFG" "$REPO_ROOT/src/${REQ_CFG}.tcl" "$REPO_ROOT/$REQ_CFG" "$REPO_ROOT/${REQ_CFG}.tcl"; do
+        [[ -z "$CFG_FILE" && -f "$cand" ]] && CFG_FILE="$cand"
+    done
+else
+    [[ -f "$REPO_ROOT/src/BuildCfg.tcl" ]] && CFG_FILE="$REPO_ROOT/src/BuildCfg.tcl"
+    [[ -z "$CFG_FILE" && -f "$REPO_ROOT/src/BuildCfg" ]] && CFG_FILE="$REPO_ROOT/src/BuildCfg"
+fi
 
 TARGET_VER=""
 if [[ -n "$CFG_FILE" ]]; then
@@ -73,6 +89,7 @@ echo "======================================================================"
 echo " Libero CLI   : $RESOLVED_LIBERO"
 echo " Project Root : $REPO_ROOT"
 echo " Entry Script : $PROJECT_TCL"
+[[ -n "$CFG_FILE" ]] && echo " BuildCfg     : $CFG_FILE"
 echo " Script Args  : ${CLI_ARGS:-(none - executing full src/BuildCfg.tcl flow)}"
 echo " Batch Log    : $BATCH_LOG"
 echo "======================================================================"
