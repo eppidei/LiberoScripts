@@ -3133,6 +3133,7 @@ proc ::LiberoUtils::BuildSoftConsole {iCfgDict iMainScriptFolder iResourceDir iB
 
             set cdtArgs [list \
                 -nosplash \
+                --launcher.suppressErrors \
                 -application org.eclipse.cdt.managedbuilder.core.headlessbuild \
                 -data $scWsDir \
                 -import $importUri \
