@@ -2895,19 +2895,26 @@ proc ::LiberoUtils::SyncExtRepos {iCfgDict iMainScriptFolder iResourceDir {iVari
                     INFO_MSG "External repo '$name' already present at $relPrefix (pinned ref: $targetSpec; pass UPDATE_EXT_REPOS to sync)"
                 }
             } elseif {$mode eq "submodule"} {
-                if {!$isPopulated} {
-                    set hasGitmoduleEntry 0
-                    set gitmodulesFile [file join $repoRoot .gitmodules]
-                    if {[file isfile $gitmodulesFile]} {
-                        set gfd [open $gitmodulesFile r]
-                        set gtxt [read $gfd]
-                        close $gfd
-                        if {[string first $relPrefix $gtxt] != -1} {
-                            set hasGitmoduleEntry 1
-                        }
+                set hasGitmoduleEntry 0
+                set gitmodulesFile [file join $repoRoot .gitmodules]
+                if {[file isfile $gitmodulesFile]} {
+                    set gfd [open $gitmodulesFile r]
+                    set gtxt [read $gfd]
+                    close $gfd
+                    if {[string first $relPrefix $gtxt] != -1} {
+                        set hasGitmoduleEntry 1
                     }
+                }
+                if {!$hasGitmoduleEntry && ![catch {exec git ls-files --stage -- $relPrefix} stageLine]} {
+                    if {[string match "160000 *" [string trim $stageLine]]} {
+                        set hasGitmoduleEntry 1
+                    }
+                }
+
+                if {!$isPopulated} {
                     if {$hasGitmoduleEntry} {
                         INFO_MSG "Initializing existing git submodule '$name' -> $relPrefix ..."
+                        catch {exec -ignorestderr -- git submodule sync -- $relPrefix}
                         if {[catch {exec -ignorestderr -- git submodule update --init --recursive -- $relPrefix} smOut]} {
                             error "git submodule update --init failed for '$relPrefix': $smOut"
                         }
@@ -2916,35 +2923,99 @@ proc ::LiberoUtils::SyncExtRepos {iCfgDict iMainScriptFolder iResourceDir {iVari
                             file delete -force $targetAbs
                         }
                         INFO_MSG "Adding external repo '$name' via git submodule ($url) -> $relPrefix ..."
-                        if {[catch {exec -ignorestderr -- git submodule add -- $url $relPrefix} smOut]} {
+                        if {[catch {exec -ignorestderr -- git submodule add --force -- $url $relPrefix} smOut]} {
                             error "git submodule add failed for '$name' ($url): $smOut"
                         }
                     }
-                    if {$targetSpec ne "" && $targetSpec ne "HEAD"} {
+
+                    set curSha ""
+                    catch {set curSha [string trim [exec git -C $targetAbs rev-parse HEAD]]}
+                    set needCheckout 0
+                    if {$commitPin ne ""} {
+                        if {![string match -nocase "${commitPin}*" $curSha]} {
+                            set needCheckout 1
+                        }
+                    } elseif {$targetSpec ne "" && $targetSpec ne "HEAD"} {
+                        set needCheckout 1
+                    }
+
+                    if {$needCheckout} {
                         INFO_MSG "Checking out '$targetSpec' in submodule $relPrefix ..."
                         if {[catch {exec -ignorestderr -- git -C $targetAbs checkout $targetSpec} coOut]} {
+                            catch {exec -ignorestderr -- git -C $targetAbs fetch --no-tags origin $targetSpec}
                             catch {exec -ignorestderr -- git -C $targetAbs fetch --all --tags}
                             if {[catch {exec -ignorestderr -- git -C $targetAbs checkout $targetSpec} coOut2]} {
                                 error "Failed checking out '$targetSpec' in submodule '$relPrefix': $coOut2"
                             }
                         }
+                        catch {exec -ignorestderr -- git -C $targetAbs submodule update --init --recursive}
                     }
-                    INFO_MSG "Initialized external repo '$name' via git submodule at $relPrefix"
-                } elseif {$doUpdate} {
-                    INFO_MSG "Updating git submodule '$name' ($relPrefix -> $targetSpec) ..."
-                    catch {exec -ignorestderr -- git -C $targetAbs fetch --all --tags}
-                    if {$targetSpec ne "" && $targetSpec ne "HEAD"} {
-                        if {[catch {exec -ignorestderr -- git -C $targetAbs checkout $targetSpec} coOut]} {
-                            error "Failed checking out '$targetSpec' in submodule '$relPrefix': $coOut"
-                        }
-                    } else {
-                        if {[catch {exec -ignorestderr -- git submodule update --remote --recursive -- $relPrefix} smOut]} {
-                            error "git submodule update --remote failed for '$relPrefix': $smOut"
-                        }
+
+                    if {!$hasGitmoduleEntry} {
+                        catch {exec -ignorestderr -- git add .gitmodules $relPrefix}
                     }
-                    INFO_MSG "Updated external repo '$name' in $relPrefix"
+                    set finalSha ""
+                    catch {set finalSha [string range [string trim [exec git -C $targetAbs rev-parse HEAD]] 0 11]}
+                    INFO_MSG "Initialized external repo '$name' via git submodule at $relPrefix ($finalSha)"
                 } else {
-                    INFO_MSG "External repo '$name' already present at $relPrefix (pinned ref: $targetSpec; pass UPDATE_EXT_REPOS to sync)"
+                    if {![catch {exec git -C $targetAbs remote get-url origin} curUrl]} {
+                        if {[string trim $curUrl] ne $url} {
+                            INFO_MSG "Updating origin URL for submodule '$name' -> $url"
+                            catch {exec -ignorestderr -- git -C $targetAbs remote set-url origin $url}
+                            if {[file isfile $gitmodulesFile]} {
+                                catch {exec -ignorestderr -- git config -f $gitmodulesFile "submodule.${relPrefix}.url" $url}
+                                catch {exec -ignorestderr -- git submodule sync -- $relPrefix}
+                            }
+                        }
+                    }
+
+                    set curSha ""
+                    catch {set curSha [string trim [exec git -C $targetAbs rev-parse HEAD]]}
+
+                    if {$commitPin ne ""} {
+                        if {![string match -nocase "${commitPin}*" $curSha]} {
+                            INFO_MSG "Submodule '$name' HEAD ([string range $curSha 0 11]) differs from BuildCfg commit '$commitPin'; updating submodule version ..."
+                            if {[catch {exec git -C $targetAbs cat-file -e "${commitPin}^{commit}"}]} {
+                                catch {exec -ignorestderr -- git -C $targetAbs fetch --no-tags origin $commitPin}
+                                catch {exec -ignorestderr -- git -C $targetAbs fetch --all --tags}
+                            }
+                            if {[catch {exec -ignorestderr -- git -C $targetAbs checkout $commitPin} coOut]} {
+                                error "Failed switching submodule '$relPrefix' to commit '$commitPin': $coOut"
+                            }
+                            catch {exec -ignorestderr -- git -C $targetAbs submodule update --init --recursive}
+                            set newSha [string trim [exec git -C $targetAbs rev-parse HEAD]]
+                            catch {exec -ignorestderr -- git add -- $relPrefix}
+                            INFO_MSG "Updated submodule '$name' ($relPrefix) to [string range $newSha 0 11] and staged gitlink (commit parent repo to record new submodule version)"
+                        } elseif {$doUpdate} {
+                            INFO_MSG "External submodule '$name' already matches pinned commit [string range $curSha 0 11] (edit 'commit' in BuildCfg or set commit \"\" to pull latest '$ref')"
+                        } else {
+                            INFO_MSG "External submodule '$name' verified at pinned commit [string range $curSha 0 11] ($relPrefix)"
+                        }
+                    } elseif {$doUpdate} {
+                        set targetRef [expr {$ref ne "" ? $ref : "HEAD"}]
+                        INFO_MSG "Updating git submodule '$name' ($relPrefix) to latest '$targetRef' ..."
+                        catch {exec -ignorestderr -- git -C $targetAbs fetch --all --tags}
+                        if {$targetRef ne "HEAD" && ![catch {exec git -C $targetAbs rev-parse --verify "refs/remotes/origin/${targetRef}^{commit}"} remSha]} {
+                            set resolvedRef [string trim $remSha]
+                        } else {
+                            set resolvedRef $targetRef
+                        }
+                        if {$resolvedRef ne "HEAD"} {
+                            if {[catch {exec -ignorestderr -- git -C $targetAbs checkout $resolvedRef} coOut]} {
+                                error "Failed checking out '$targetRef' ($resolvedRef) in submodule '$relPrefix': $coOut"
+                            }
+                        } else {
+                            if {[catch {exec -ignorestderr -- git submodule update --remote --recursive -- $relPrefix} smOut]} {
+                                error "git submodule update --remote failed for '$relPrefix': $smOut"
+                            }
+                        }
+                        catch {exec -ignorestderr -- git -C $targetAbs submodule update --init --recursive}
+                        set newSha [string trim [exec git -C $targetAbs rev-parse HEAD]]
+                        catch {exec -ignorestderr -- git add -- $relPrefix}
+                        INFO_MSG "Updated submodule '$name' ($relPrefix) to '$targetRef' @ $newSha and staged gitlink (pin commit \"$newSha\" in BuildCfg if desired)"
+                    } else {
+                        INFO_MSG "External submodule '$name' present at [string range $curSha 0 11] ($relPrefix; pass UPDATE_EXT_REPOS to pull latest '$ref')"
+                    }
                 }
             } else {
                 error "Unsupported ext_repos mode '$mode' for '$name'."
