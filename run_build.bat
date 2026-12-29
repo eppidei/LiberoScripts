@@ -27,9 +27,10 @@ if not exist "!PROJECT_TCL!" (
     exit /b 1
 )
 
-REM 1. Locate libero.exe (LIBERO_EXE -> ACTEL_SW_DIR -> C:\Microchip\Libero_SoC_*)
+REM 1. Locate libero.exe (LIBERO_EXE / LIBERO_BIN -> ACTEL_SW_DIR -> C:\Microchip\Libero_SoC_*)
 set "RESOLVED_LIBERO="
 if defined LIBERO_EXE if exist "!LIBERO_EXE!" set "RESOLVED_LIBERO=!LIBERO_EXE!"
+if not defined RESOLVED_LIBERO if defined LIBERO_BIN if exist "!LIBERO_BIN!" set "RESOLVED_LIBERO=!LIBERO_BIN!"
 
 if not defined RESOLVED_LIBERO if defined ACTEL_SW_DIR (
     if exist "!ACTEL_SW_DIR!\bin\libero.exe" set "RESOLVED_LIBERO=!ACTEL_SW_DIR!\bin\libero.exe"
@@ -61,8 +62,7 @@ if not defined RESOLVED_LIBERO (
     exit /b 1
 )
 
-set "BATCH_LOG=!REPO_ROOT!\build\libero_cli_batch.log"
-if not exist "!REPO_ROOT!\build" mkdir "!REPO_ROOT!\build" 2>nul
+set "BATCH_LOG=!REPO_ROOT!\libero_cli_batch.log"
 if exist "!BATCH_LOG!" del /f /q "!BATCH_LOG!" 2>nul
 
 set "PROJECT_TCL_FWD=!PROJECT_TCL:\=/!"

@@ -30,7 +30,7 @@ if [[ ! -f "$PROJECT_TCL" ]]; then
     exit 1
 fi
 
-RESOLVED_LIBERO="${LIBERO_EXE:-}"
+RESOLVED_LIBERO="${LIBERO_EXE:-${LIBERO_BIN:-}}"
 if [[ -z "$RESOLVED_LIBERO" && -n "${ACTEL_SW_DIR:-}" ]]; then
     [[ -x "$ACTEL_SW_DIR/bin/libero" ]] && RESOLVED_LIBERO="$ACTEL_SW_DIR/bin/libero"
 fi
@@ -48,8 +48,7 @@ if [[ -z "$RESOLVED_LIBERO" || ! -x "$RESOLVED_LIBERO" ]]; then
     exit 1
 fi
 
-mkdir -p "$REPO_ROOT/build"
-BATCH_LOG="$REPO_ROOT/build/libero_cli_batch.log"
+BATCH_LOG="$REPO_ROOT/libero_cli_batch.log"
 rm -f "$BATCH_LOG"
 
 CLI_ARGS="$*"
